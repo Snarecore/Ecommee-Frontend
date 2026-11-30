@@ -3,6 +3,38 @@ import { Product } from "../interface/product.interface";
 import { cartAtom, cartCounterAtom, CartItem } from "../store/cart-store";
 import { showSuccessToast, showErrorToast } from "../utils/toast-utils";
 import { isProductOutOfStock, isSizeOutOfStock } from "../utils/stock-utils";
+import { finalPrice } from "../utils/product-utils";
+
+/**
+ * A cart line is one product in one size. Everything that changes a line (quantity, removal,
+ * React keys) goes through this key, so two sizes of the same product never affect each other.
+ */
+export const getCartLineKey = (item: { id: string; selectedSize?: string | null; selectedColor?: string | null }): string =>
+	`${item.id}::${item.selectedSize || ""}::${item.selectedColor || ""}`;
+
+/**
+ * Units of this product/size that can be bought, or null when the store does not track stock for it.
+ * Read from the product before it is spread into a cart line, because the line's own `quantity`
+ * is the cart quantity and overwrites the product's stock field.
+ */
+const getStockLimit = (product: Product, size?: string): number | null => {
+	const p = product as Product & { availableStock?: number };
+	if (typeof p.availableStock === "number") return Math.max(0, p.availableStock);
+	if (size && p.sizeStock && typeof p.sizeStock === "object" && size in p.sizeStock) {
+		return Math.max(0, Number(p.sizeStock[size]) || 0);
+	}
+	if (typeof p.quantity === "number") return Math.max(0, p.quantity);
+	return null;
+};
+
+/** Stock limit for a line already in the cart (its `quantity` is the cart quantity). */
+const getLineStockLimit = (line: CartItem): number | null => {
+	if (typeof line.availableStock === "number") return Math.max(0, line.availableStock);
+	if (line.selectedSize && line.sizeStock && line.selectedSize in line.sizeStock) {
+		return Math.max(0, Number(line.sizeStock[line.selectedSize]) || 0);
+	}
+	return null;
+};
 
 const useCart = () => {
 	const [cartItems, setCartItems] = useAtom(cartAtom);
@@ -18,66 +50,95 @@ const useCart = () => {
 			return;
 		}
 
-		const sizeToSave = selectedSize || (product as any).selectedSize || undefined;
+		const sizeToSave = selectedSize || (product as CartItem).selectedSize || undefined;
+		const stockLimit = getStockLimit(product, sizeToSave);
+		const lineKey = getCartLineKey({ id: product.id, selectedSize: sizeToSave });
+		const existingIndex = cartItems.findIndex((item) => getCartLineKey(item) === lineKey);
+		const currentQty = existingIndex > -1 ? cartItems[existingIndex].quantity : 0;
+		const requestedQty = currentQty + Math.max(1, Math.floor(quantity));
 
-		const existingIndex = cartItems.findIndex(
-			(item) => item.id === product.id && (sizeToSave ? item.selectedSize === sizeToSave : true)
-		);
+		if (stockLimit !== null && requestedQty > stockLimit) {
+			showErrorToast(
+				stockLimit > currentQty
+					? `Only ${stockLimit} available${sizeToSave ? ` in size ${sizeToSave}` : ""}.`
+					: `You already have all ${stockLimit} available${sizeToSave ? ` in size ${sizeToSave}` : ""} in your cart.`
+			);
+			if (stockLimit <= currentQty) return;
+		}
+		const finalQty = stockLimit !== null ? Math.min(requestedQty, stockLimit) : requestedQty;
 
 		if (existingIndex > -1) {
 			const updatedItems = [...cartItems];
 			updatedItems[existingIndex] = {
 				...updatedItems[existingIndex],
-				quantity: updatedItems[existingIndex].quantity + quantity,
-				...(sizeToSave ? { selectedSize: sizeToSave } : {})
+				quantity: finalQty,
+				...(stockLimit !== null ? { availableStock: stockLimit } : {})
 			};
 			setCartItems(updatedItems);
 			showSuccessToast("Item quantity increased in cart.");
 		} else {
-			const newItemList = [...cartItems, { ...product, quantity, ...(sizeToSave ? { selectedSize: sizeToSave } : {}) }];
-			setCartItems(newItemList);
+			const newLine: CartItem = {
+				...product,
+				quantity: finalQty,
+				...(sizeToSave ? { selectedSize: sizeToSave } : {}),
+				...(stockLimit !== null ? { availableStock: stockLimit } : {})
+			};
+			setCartItems([...cartItems, newLine]);
 			showSuccessToast("Item added to cart.");
 		}
-	};	
+	};
 
-	const removeFromCart = (product: Product, selectedSize?: string) => {
-		const filteredItems = cartItems.filter(
-			(item) => !(item.id === product.id &&
-				(selectedSize ? item.selectedSize === selectedSize : !item.selectedSize || item.selectedSize === (product as any).selectedSize))
-		);
-		setCartItems(filteredItems);
+	const removeFromCart = (line: CartItem) => {
+		const lineKey = getCartLineKey(line);
+		setCartItems(cartItems.filter((item) => getCartLineKey(item) !== lineKey));
 		showErrorToast("Item removed from cart.");
 	};
 
-	const increaseQuantity = (productId: string) => {
-		const updatedItems = cartItems.map((item) =>
-			item.id === productId ? { ...item, quantity: item.quantity + 1 } : item
+	const increaseQuantity = (line: CartItem) => {
+		const lineKey = getCartLineKey(line);
+		const current = cartItems.find((item) => getCartLineKey(item) === lineKey);
+		if (!current) return;
+
+		const limit = getLineStockLimit(current);
+		if (limit !== null && current.quantity + 1 > limit) {
+			showErrorToast(`Only ${limit} available${current.selectedSize ? ` in size ${current.selectedSize}` : ""}.`);
+			return;
+		}
+		setCartItems(
+			cartItems.map((item) => (getCartLineKey(item) === lineKey ? { ...item, quantity: item.quantity + 1 } : item))
 		);
-		setCartItems(updatedItems);
 		showSuccessToast("Quantity increased.");
 	};
 
-	const decreaseQuantity = (productId: string) => {
-		const product = cartItems.find((item) => item.id === productId);
-		if (!product) return;
+	const decreaseQuantity = (line: CartItem) => {
+		const lineKey = getCartLineKey(line);
+		const current = cartItems.find((item) => getCartLineKey(item) === lineKey);
+		if (!current) return;
 
-		if (product.quantity <= 1) {
-			removeFromCart(product);
-		} else {
-			const updatedItems = cartItems.map((item) =>
-				item.id === productId ? { ...item, quantity: item.quantity - 1 } : item
-			);
-			setCartItems(updatedItems);
-			showSuccessToast("Quantity decreased.");
+		if (current.quantity <= 1) {
+			removeFromCart(current);
+			return;
 		}
+		setCartItems(
+			cartItems.map((item) => (getCartLineKey(item) === lineKey ? { ...item, quantity: item.quantity - 1 } : item))
+		);
+		showSuccessToast("Quantity decreased.");
 	};
 
 	const isInCart = (product: Product) => {
 		return cartItems.some((item) => item.id === product.id);
 	};
 
+	/** Display-only estimate using discounted unit prices; the server computes the payable total. */
 	const calculateTotalPrice = (): number => {
-		return cartItems.reduce((total, item) => total + item.price * item.quantity, 0);
+		return cartItems.reduce((total, item) => {
+			const unit = finalPrice({
+				price: Number(item.price) || 0,
+				discountType: item.discountType,
+				discountAmount: item.discountAmount ?? 0
+			});
+			return total + unit * item.quantity;
+		}, 0);
 	};
 
 	const clearCart = () => {
@@ -100,7 +161,7 @@ const useCart = () => {
 				continue; // Skip out-of-stock incoming items
 			}
 
-			const variantKey = item.variantId || `${item.id}:${item.selectedSize || ''}:${item.selectedColor || ''}`;
+			const variantKey = getCartLineKey(item);
 			const safeQty = Number.isInteger(item.quantity) && item.quantity >= 1 ? item.quantity : 1;
 
 			if (aggregatedIncoming.has(variantKey)) {
@@ -134,9 +195,9 @@ const useCart = () => {
 		const merged = [...cartItems];
 
 		for (const incoming of validatedIncomingList) {
-			const incomingKey = incoming.variantId || `${incoming.id}:${incoming.selectedSize || ''}:${incoming.selectedColor || ''}`;
+			const incomingKey = getCartLineKey(incoming);
 			const existingIndex = merged.findIndex(
-				(item) => (item.variantId || `${item.id}:${item.selectedSize || ''}:${item.selectedColor || ''}`) === incomingKey
+				(item) => getCartLineKey(item) === incomingKey
 			);
 
 			const maxStock = incoming.availableStock!;

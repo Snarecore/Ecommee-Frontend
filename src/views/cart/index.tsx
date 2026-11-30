@@ -1,6 +1,6 @@
 'use client';
 import Image from "next/image";
-import useCart from "../../hooks/useCart";
+import useCart, { getCartLineKey } from "../../hooks/useCart";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
 import { TbArrowBackUp } from "react-icons/tb";
@@ -167,7 +167,7 @@ const MyCart = () => {
 
                       return (
                         <div
-                          key={item.id + (item.selectedSize || "")}
+                          key={getCartLineKey(item)}
                           className="bg-white rounded-2xl border border-neutral-200/80 p-3.5 sm:p-4 shadow-xs flex flex-col md:grid md:grid-cols-12 items-start md:items-center gap-3 sm:gap-4 transition-all duration-200 hover:border-neutral-300"
                         >
                           {/* Product Details */}
@@ -236,7 +236,7 @@ const MyCart = () => {
                           <div className="w-full md:col-span-2 flex items-center justify-between md:justify-center pt-2 md:pt-0 border-t md:border-t-0 border-neutral-100">
                             <div className="flex items-center border border-neutral-200 rounded-xl overflow-hidden bg-neutral-50/50 shadow-xs">
                               <button
-                                onClick={() => decreaseQuantity(item.id)}
+                                onClick={() => decreaseQuantity(item)}
                                 className="px-3 py-1.5 hover:bg-neutral-200/60 active:scale-95 text-neutral-700 font-bold text-sm transition-all cursor-pointer"
                               >
                                 -
@@ -245,7 +245,7 @@ const MyCart = () => {
                                 {item.quantity}
                               </span>
                               <button
-                                onClick={() => increaseQuantity(item.id)}
+                                onClick={() => increaseQuantity(item)}
                                 className="px-3 py-1.5 hover:bg-neutral-200/60 active:scale-95 text-neutral-700 font-bold text-sm transition-all cursor-pointer"
                               >
                                 +
