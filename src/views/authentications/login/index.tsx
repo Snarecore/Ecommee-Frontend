@@ -16,6 +16,7 @@ import { useAPI } from "../../../hooks/useApi";
 import apiConfig from "../../../config/api.json";
 import { loginQueryKey } from "../../../config/query-key";
 import { showErrorToast, showSuccessToast } from "../../../utils/toast-utils";
+import { getSafeRedirectPath } from "../../../utils/safe-redirect";
 import { loginWithGoogle, logoutFirebaseUser } from "../../../services/firebase-auth.service";
 
 const initialFieldValues = {
@@ -31,8 +32,7 @@ const requiredFields: any = [
 const Login = () => {
     const router = useRouter();
     const searchParams = useSearchParams();
-    const rawFrom = searchParams?.get("from") || "/";
-    const targetFrom = (rawFrom.startsWith("/") && !rawFrom.startsWith("//")) ? rawFrom : "/";
+    const targetFrom = getSafeRedirectPath(searchParams?.get("from"));
 
     const setUser = useSetAtom(userAtom);
     const { postMutation, handleApiMutation } = useAPI();

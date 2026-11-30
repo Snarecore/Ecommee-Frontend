@@ -1,86 +1,81 @@
 import { NextResponse } from 'next/server';
 import type { NextRequest } from 'next/server';
 
-const ROLE_HIERARCHY: Record<string, number> = {
-  customer: 10,
-  user: 10,
-  seller: 15,
-  vendor: 15,
-  admin: 20,
-  superadmin: 30,
-  super_admin: 30,
-};
+/**
+ * Optimistic route gate for signed-in pages. It only decides whether to show the login page
+ * first; it is NOT the security boundary and never can be:
+ *
+ * - The JWT is signed by the backend, and this app does not (and should not) hold the signing
+ *   secret, so a token can be decoded here but not verified.
+ * - When the API is called cross-origin, the backend's httpOnly cookies are not visible to this
+ *   origin at all, so only the `user` hint cookie is available.
+ *
+ * Real protection: every API call is authorised by the backend, and protected pages render
+ * through RoleProtectedRoute, which waits for AppInitializer to confirm the session with
+ * /auth/customer/me. A forged cookie therefore only gets an empty page shell that is logged out
+ * on the first API call.
+ */
 
-function parseJwtPayload(token?: string | null): any {
-  if (!token) return null;
+const ACCESS_TOKEN_COOKIES = ['cloth_customer_access', 'cloth_admin_access', 'accessToken'];
+const REFRESH_TOKEN_COOKIES = ['cloth_customer_refresh', 'cloth_admin_refresh', 'refreshToken'];
+const CLOCK_SKEW_SECONDS = 30;
+
+type TokenHint = 'valid' | 'expired' | 'none';
+
+function decodeJwtPayload(token: string): Record<string, unknown> | null {
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
   try {
-    const parts = token.split('.');
-    if (parts.length !== 3) return null;
     const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
-    const json = atob(base64);
-    return JSON.parse(json);
+    const padded = base64.padEnd(base64.length + ((4 - (base64.length % 4)) % 4), '=');
+    const payload = JSON.parse(atob(padded));
+    return payload && typeof payload === 'object' ? payload : null;
   } catch {
     return null;
   }
 }
 
-export function middleware(request: NextRequest) {
-  const pathname = request.nextUrl.pathname;
-
-  const protectedPaths = [
-    '/customer-dashboard',
-    '/wallet',
-    '/chat',
-  ];
-
-  const isProtected = protectedPaths.some(path => pathname === path || pathname.startsWith(path + '/'));
-
-  if (isProtected) {
-    const authToken =
-      request.cookies.get('cloth_customer_access')?.value ||
-      request.cookies.get('cloth_admin_access')?.value ||
-      request.cookies.get('accessToken')?.value;
-
-    const userCookie = request.cookies.get('user')?.value;
-
-    let userRole = '';
-    let isAuthenticated = false;
-
-    if (authToken) {
-      const payload = parseJwtPayload(authToken);
-      if (payload && (payload.sub || payload.id || payload._id || payload.email || payload.uid || payload.user_id)) {
-        isAuthenticated = true;
-        userRole = String(payload.role || payload.roles || 'customer').trim().toLowerCase();
-      }
-    }
-
-    if (!isAuthenticated && userCookie) {
-      try {
-        const decoded = userCookie.startsWith('%') ? decodeURIComponent(userCookie) : userCookie;
-        const parsed = JSON.parse(decoded);
-        if (parsed && (parsed.id || parsed._id || parsed.email || parsed.token || parsed.uid)) {
-          isAuthenticated = true;
-          userRole = String(parsed.role || 'customer').trim().toLowerCase();
-        }
-      } catch {}
-    }
-
-    if (!isAuthenticated) {
-      const loginUrl = new URL('/login', request.url);
-      loginUrl.searchParams.set('from', pathname + request.nextUrl.search);
-      return NextResponse.redirect(loginUrl);
-    }
-
-    const userLevel = ROLE_HIERARCHY[userRole] ?? 10;
-
-    // Customer protected routes require at least Level 10 (Customer=10, Admin=20)
-    const requiredLevel = 10;
-    if (userLevel < requiredLevel) {
-      return NextResponse.redirect(new URL('/', request.url));
-    }
+/** Reads the access-token cookie (only visible when the API is proxied through this origin). */
+function accessTokenHint(request: NextRequest): TokenHint {
+  for (const name of ACCESS_TOKEN_COOKIES) {
+    const token = request.cookies.get(name)?.value;
+    if (!token) continue;
+    const payload = decodeJwtPayload(token);
+    if (!payload || (typeof payload.sub !== 'string' && typeof payload.id !== 'string')) return 'none';
+    const exp = typeof payload.exp === 'number' ? payload.exp : 0;
+    return exp > Date.now() / 1000 - CLOCK_SKEW_SECONDS ? 'valid' : 'expired';
   }
+  return 'none';
+}
 
-  return NextResponse.next();
+/** The `user` cookie is written by the app after the backend confirmed the session. A hint only. */
+function hasUserHint(request: NextRequest): boolean {
+  const raw = request.cookies.get('user')?.value;
+  if (!raw) return false;
+  try {
+    const parsed = JSON.parse(raw.startsWith('%') ? decodeURIComponent(raw) : raw);
+    return Boolean(parsed && typeof parsed === 'object' && (parsed.id || parsed._id));
+  } catch {
+    return false;
+  }
+}
+
+export function middleware(request: NextRequest) {
+  const tokenHint = accessTokenHint(request);
+  const hasRefreshCookie = REFRESH_TOKEN_COOKIES.some((name) => Boolean(request.cookies.get(name)?.value));
+
+  const looksSignedIn =
+    tokenHint === 'valid' ||
+    // An expired access token is fine while a refresh cookie exists; the client rotates it.
+    (tokenHint === 'expired' && hasRefreshCookie) ||
+    // Cross-origin API: auth cookies live on the API domain, so fall back to the hint cookie.
+    (tokenHint === 'none' && hasUserHint(request));
+
+  if (looksSignedIn) return NextResponse.next();
+
+  const loginUrl = new URL('/login', request.url);
+  loginUrl.searchParams.set('from', request.nextUrl.pathname + request.nextUrl.search);
+  return NextResponse.redirect(loginUrl);
 }
 
 export const config = {
