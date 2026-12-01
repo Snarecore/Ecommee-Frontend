@@ -9,10 +9,8 @@ import { userAtom } from "@/store/user-store";
 import useCart, { getCartLineKey } from "@/hooks/useCart";
 import { finalPrice, formatImageUrl } from "@/utils/product-utils";
 import { isProductOutOfStock, isSizeOutOfStock } from "@/utils/stock-utils";
-import {
-  calculateDeliveryZoneAndFee,
-  PaymentMethod
-} from "@/utils/order-service";
+import { PaymentMethod } from "@/utils/order-service";
+import { BD_DISTRICTS, toDistrict } from "@/constants/bd-districts";
 import apiConfig from "@/config/api.json";
 import { postData } from "@/services/api-service";
 import { getUserToken } from "@/hooks/useApi";
@@ -57,7 +55,7 @@ import {
 const CheckoutView = () => {
   const router = useRouter();
   const user = useAtomValue(userAtom);
-  const { cartItems, clearCart } = useCart();
+  const { cartItems, clearCart, removeFromCart } = useCart();
   
   const stripeCardRef = React.useRef<StripeCardSectionRef>(null);
 
@@ -97,7 +95,8 @@ const CheckoutView = () => {
   const [phone, setPhone] = useState((user as any)?.phone || "");
   const [email, setEmail] = useState((user as any)?.email || "");
   const [address, setAddress] = useState((user as any)?.address || "");
-  const [city, setCity] = useState((user as any)?.city || "Dhaka");
+  // District from the fixed list: the server prices delivery by exact district.
+  const [city, setCity] = useState(toDistrict((user as any)?.city) || "Dhaka");
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>("COD");
   const [specialNote, setSpecialNote] = useState("");
 
@@ -123,19 +122,25 @@ const CheckoutView = () => {
       if (u.phone && !phone) setPhone(u.phone);
       if (u.email && !email) setEmail(u.email);
       if (u.address && !address) setAddress(u.address);
-      if (u.city && !city) setCity(u.city);
+      if (u.city && !city) setCity(toDistrict(u.city));
     }
   }, [user]);
 
   // Server-authoritative Price & Delivery Calculation (Backend SSOT)
+  // The order is placed only against a server-calculated total. If the preview fails we do not
+  // fall back to a local estimate: the customer would see one amount and be charged another.
   const [serverCalculation, setServerCalculation] = useState<{
     subtotal: number;
     deliveryCharge: number;
     deliveryZone: "inside_dhaka" | "outside_dhaka";
     discountAmount: number;
     totalAmount: number;
+    canCheckout: boolean;
+    unavailableItems: Array<{ productId: string; size?: string; code: string; message: string }>;
   } | null>(null);
   const [isCalculatingPrice, setIsCalculatingPrice] = useState(false);
+  const [previewFailed, setPreviewFailed] = useState(false);
+  const [previewRetryKey, setPreviewRetryKey] = useState(0);
 
   useEffect(() => {
     if (!isMounted || cartItems.length === 0) return;
@@ -143,6 +148,7 @@ const CheckoutView = () => {
     let isCancelled = false;
     const fetchServerCalculation = async () => {
       setIsCalculatingPrice(true);
+      setPreviewFailed(false);
       try {
         const payload = {
           items: cartItems.map((item) => ({
@@ -151,6 +157,7 @@ const CheckoutView = () => {
             size: item.selectedSize
           })),
           city: city.trim(),
+          phone: phone.trim() || undefined,
           couponCode: appliedCoupon?.couponCode || undefined
         };
         const token = getUserToken();
@@ -164,13 +171,21 @@ const CheckoutView = () => {
           setServerCalculation({
             subtotal: Number(data.subtotal) || 0,
             deliveryCharge: Number(data.deliveryCharge) || 0,
-            deliveryZone: data.deliveryZone || (city.toLowerCase().includes("dhaka") ? "inside_dhaka" : "outside_dhaka"),
+            deliveryZone: data.deliveryZone === "inside_dhaka" ? "inside_dhaka" : "outside_dhaka",
             discountAmount: Number(data.discountAmount) || 0,
-            totalAmount: Number(data.totalAmount) || 0
+            totalAmount: Number(data.totalAmount) || 0,
+            canCheckout: data.canCheckout !== false,
+            unavailableItems: Array.isArray(data.unavailableItems) ? data.unavailableItems : []
           });
+        } else if (!isCancelled) {
+          setServerCalculation(null);
+          setPreviewFailed(true);
         }
       } catch (err) {
-        // Fallback seamlessly to local calculation if endpoint is temporarily unavailable
+        if (!isCancelled) {
+          setServerCalculation(null);
+          setPreviewFailed(true);
+        }
       } finally {
         if (!isCancelled) setIsCalculatingPrice(false);
       }
@@ -181,26 +196,29 @@ const CheckoutView = () => {
     return () => {
       isCancelled = true;
     };
-  }, [cartItems, city, appliedCoupon, isMounted]);
+    // phone is read for the guest coupon-limit check; re-pricing on every keystroke is not needed.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cartItems, city, appliedCoupon, isMounted, previewRetryKey]);
 
-  // Fallback local subtotal calculation
-  const fallbackSubtotal = cartItems.reduce((sum, item) => {
-    const unit = finalPrice({
-      price: Number(item.price) || 0,
-      discountType: item.discountType,
-      discountAmount: item.discountAmount ?? 0
-    });
-    return sum + unit * (item.quantity ?? 1);
-  }, 0);
+  // Totals shown and charged come only from the server.
+  const cartSubtotal = serverCalculation?.subtotal ?? 0;
+  const deliveryCharge = serverCalculation?.deliveryCharge ?? 0;
+  const deliveryZone = serverCalculation?.deliveryZone ?? (city === "Dhaka" ? "inside_dhaka" : "outside_dhaka");
+  const couponDiscount = serverCalculation?.discountAmount ?? 0;
+  const grandTotal = serverCalculation?.totalAmount ?? 0;
+  const unavailableItems = serverCalculation?.unavailableItems ?? [];
+  const pricingReady = Boolean(serverCalculation) && !isCalculatingPrice && !previewFailed;
+  const canPlaceOrder = pricingReady && serverCalculation!.canCheckout && Boolean(city);
+  const formatAmount = (n: number) => (pricingReady ? `৳${n.toFixed(2)}` : "…");
 
-  const fallbackDelivery = calculateDeliveryZoneAndFee(city);
-
-  // Authoritative calculations from backend first, with local fallback
-  const cartSubtotal = serverCalculation?.subtotal ?? fallbackSubtotal;
-  const deliveryCharge = serverCalculation?.deliveryCharge ?? fallbackDelivery.deliveryCharge;
-  const deliveryZone = serverCalculation?.deliveryZone ?? fallbackDelivery.deliveryZone;
-  const couponDiscount = serverCalculation?.discountAmount ?? (appliedCoupon ? appliedCoupon.discountAmount : 0);
-  const grandTotal = serverCalculation?.totalAmount ?? Math.max(0, cartSubtotal + deliveryCharge - couponDiscount);
+  const removeUnavailableItems = () => {
+    const blocked = new Set(unavailableItems.map((u) => `${u.productId}::${u.size || ""}`));
+    const blockedProducts = new Set(unavailableItems.filter((u) => u.code === "PRODUCT_UNAVAILABLE").map((u) => u.productId));
+    cartItems
+      .filter((it) => blockedProducts.has(it.id) || blocked.has(`${it.id}::${it.selectedSize || ""}`))
+      .forEach((it) => removeFromCart(it));
+    showSuccessToast("Unavailable items removed from your cart.");
+  };
 
   // Debounced Incomplete Checkout Tracking (starts once a valid mobile number is entered)
   const checkoutDraft = React.useMemo(
@@ -469,6 +487,18 @@ const CheckoutView = () => {
       showErrorToast("Please enter your delivery address.");
       return;
     }
+    if (!city) {
+      showErrorToast("Please select your district.");
+      return;
+    }
+    if (!canPlaceOrder) {
+      showErrorToast(
+        unavailableItems.length > 0
+          ? "Some items in your cart can't be ordered. Remove them to continue."
+          : "Your total is still being calculated. Please wait a moment and try again."
+      );
+      return;
+    }
 
     if (requireOtp && !verifiedPhoneRecord) {
       setIsOtpModalOpen(true);
@@ -646,14 +676,21 @@ const CheckoutView = () => {
                     <label className="block text-xs font-semibold text-gray-700 mb-1">
                       City / District <span className="text-red-500">*</span>
                     </label>
-                    <input
-                      type="text"
+                    <select
                       required
-                      placeholder="e.g. Dhaka, Chittagong, Sylhet"
                       value={city}
                       onChange={(e) => setCity(e.target.value)}
-                      className="w-full border border-gray-200 rounded-lg p-2.5 text-xs sm:text-sm focus:outline-none focus:ring-2 focus:ring-[var(--color-green-primary)] transition"
-                    />
+                      className="w-full border border-gray-200 rounded-lg p-2.5 text-xs sm:text-sm bg-white focus:outline-none focus:ring-2 focus:ring-[var(--color-green-primary)] transition"
+                    >
+                      <option value="" disabled>
+                        Select your district
+                      </option>
+                      {BD_DISTRICTS.map((d) => (
+                        <option key={d} value={d}>
+                          {d}
+                        </option>
+                      ))}
+                    </select>
                   </div>
                 </div>
 
@@ -881,6 +918,7 @@ const CheckoutView = () => {
                 <CouponInput
                   items={cartItems.map((i) => ({ productId: i.id, quantity: i.quantity ?? 1 }))}
                   deliveryZone={deliveryZone}
+                  phone={phone}
                   appliedCouponCode={appliedCoupon?.couponCode}
                   appliedDiscountAmount={appliedCoupon?.discountAmount}
                   onCouponApplied={(res) => {
@@ -903,30 +941,58 @@ const CheckoutView = () => {
               <div className="border-t border-b border-gray-100 py-4 space-y-2 text-sm text-gray-600">
                 <div className="flex justify-between">
                   <span>Subtotal</span>
-                  <span className="font-semibold text-gray-800">৳{cartSubtotal.toFixed(2)}</span>
+                  <span className="font-semibold text-gray-800">{formatAmount(cartSubtotal)}</span>
                 </div>
                 <div className="flex justify-between">
                   <span>
                     Delivery Charge ({deliveryZone === "inside_dhaka" ? "Inside Dhaka" : "Outside Dhaka"})
                   </span>
-                  <span className="font-semibold text-gray-800">৳{deliveryCharge.toFixed(2)}</span>
+                  <span className="font-semibold text-gray-800">{formatAmount(deliveryCharge)}</span>
                 </div>
                 {appliedCoupon && (
                   <div className="flex justify-between text-emerald-600 font-semibold">
                     <span>Coupon Discount ({appliedCoupon.couponCode})</span>
-                    <span>-৳{appliedCoupon.discountAmount.toFixed(2)}</span>
+                    <span>-{formatAmount(couponDiscount)}</span>
                   </div>
                 )}
                 <div className="flex justify-between text-base font-extrabold text-[var(--color-green-primary)] pt-2 border-t border-gray-100">
                   <span>Total Amount</span>
-                  <span>৳{grandTotal.toFixed(2)}</span>
+                  <span>{formatAmount(grandTotal)}</span>
                 </div>
               </div>
+
+              {previewFailed && (
+                <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800 flex items-start gap-2">
+                  <FaExclamationTriangle className="mt-0.5 shrink-0" />
+                  <div>
+                    We couldn&apos;t calculate your total right now, so the order can&apos;t be placed yet.{" "}
+                    <button type="button" onClick={() => setPreviewRetryKey((k) => k + 1)} className="font-semibold underline cursor-pointer">
+                      Try again
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {unavailableItems.length > 0 && (
+                <div className="rounded-lg border border-red-200 bg-red-50 p-3 text-xs text-red-700 space-y-1.5">
+                  <p className="font-semibold flex items-center gap-1.5">
+                    <FaExclamationTriangle /> Some items can&apos;t be ordered
+                  </p>
+                  <ul className="list-disc pl-5 space-y-0.5">
+                    {unavailableItems.map((u) => (
+                      <li key={`${u.productId}-${u.size || ""}`}>{u.message}</li>
+                    ))}
+                  </ul>
+                  <button type="button" onClick={removeUnavailableItems} className="font-semibold underline cursor-pointer">
+                    Remove unavailable items
+                  </button>
+                </div>
+              )}
 
               {/* Place Order Button */}
               <button
                 type="submit"
-                disabled={isSubmitting}
+                disabled={isSubmitting || !canPlaceOrder}
                 className="w-full py-4 bg-[var(--color-green-primary)] hover:opacity-95 text-white font-bold text-lg rounded-full shadow-md transition-all duration-300 disabled:opacity-50 cursor-pointer flex items-center justify-center gap-2"
               >
                 {isSubmitting ? (
@@ -935,8 +1001,8 @@ const CheckoutView = () => {
                   <>
                     <FaShieldAlt />{" "}
                     {paymentMethod === "Online"
-                      ? `Pay Now (৳${grandTotal.toFixed(2)})`
-                      : `Place Order (৳${grandTotal.toFixed(2)})`}
+                      ? `Pay Now (${formatAmount(grandTotal)})`
+                      : `Place Order (${formatAmount(grandTotal)})`}
                   </>
                 )}
               </button>

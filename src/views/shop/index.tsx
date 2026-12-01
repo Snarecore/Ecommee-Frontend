@@ -15,6 +15,7 @@ import { Product } from "../../interface/product.interface";
 import { FaSlidersH } from "react-icons/fa";
 import { IoClose } from "react-icons/io5";
 import ProductCardOne from "../../component/card/product/ProductCardOne";
+import { buildProductListUrl } from "../../utils/shop-query";
 
 export interface ShopPageCmsData {
     id: string;
@@ -24,8 +25,14 @@ export interface ShopPageCmsData {
     isDeleted: boolean;
 }
 
-const Shop = () => {
-    const dataLimit = 12;
+interface ShopProps {
+    /** First page rendered on the server (so crawlers get products in the HTML). */
+    initialData?: unknown;
+    /** The API path `initialData` answers; it is only reused while the client asks for the same. */
+    initialUrl?: string;
+}
+
+const Shop = ({ initialData, initialUrl }: ShopProps = {}) => {
     const { fetchData, usePaginatedQuery } = useAPI();
     const router = useRouter();
     const pathname = usePathname();
@@ -36,29 +43,11 @@ const Shop = () => {
 
     const searchEntries = searchParams ? Array.from(searchParams.entries()) : [];
     const categoryEntry = searchEntries.find(([key]) => key.endsWith('CategoryId'));
-    const categoryKey = categoryEntry?.[0] || '';
     const categoryId = categoryEntry?.[1] || '';
     const currentPageNumber = parseInt(searchParams?.get("pageNumber") || "1");
-    const minPrice = searchParams?.get("minPrice") || "";
-    const maxPrice = searchParams?.get("maxPrice") || "";
-    const inStockOnly = searchParams?.get("inStockOnly") || "";
-    const discountOnly = searchParams?.get("discountOnly") || "";
-    const sortBy = searchParams?.get("sortBy") || "";
 
-    const getProductListApiUrl = () => {
-        let apiUrl = `${apiConfig.site.productListUrl}?page=${currentPageNumber}&limit=${dataLimit}`;
-        if (categoryKey && categoryId) {
-            apiUrl += `&${categoryKey}=${categoryId}`;
-        }
-        if (minPrice) apiUrl += `&minPrice=${encodeURIComponent(minPrice)}`;
-        if (maxPrice) apiUrl += `&maxPrice=${encodeURIComponent(maxPrice)}`;
-        if (inStockOnly) apiUrl += `&inStockOnly=${encodeURIComponent(inStockOnly)}`;
-        if (discountOnly) apiUrl += `&discountOnly=${encodeURIComponent(discountOnly)}`;
-        if (sortBy) apiUrl += `&sortBy=${encodeURIComponent(sortBy)}`;
-        return apiUrl;
-    };
-
-    const currentApiUrl = getProductListApiUrl();
+    const currentApiUrl = buildProductListUrl(searchParams ?? new URLSearchParams());
+    const useServerData = Boolean(initialData) && initialUrl === currentApiUrl;
 
     const handlePagination = (paginationData: { selected: number }) => {
         const selectedPage = paginationData.selected + 1;
@@ -74,7 +63,9 @@ const Shop = () => {
         isLoading
     } = usePaginatedQuery<Product>({
         queryKey: [productListQueryKey, currentApiUrl],
-        url: currentApiUrl
+        url: currentApiUrl,
+        // Reuse the server-rendered page for a minute instead of fetching it again on hydration.
+        ...(useServerData ? { initialData, staleTime: 60_000 } : {})
     });
 
     const getCategoryBreadcrumb = (categories: any[]): string[] => {

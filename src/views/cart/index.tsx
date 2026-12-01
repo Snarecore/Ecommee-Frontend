@@ -23,6 +23,7 @@ import { finalPrice, formatImageUrl } from "../../utils/product-utils";
 import { isProductOutOfStock, isSizeOutOfStock } from "../../utils/stock-utils";
 import { postData } from "../../services/api-service";
 import { getUserToken } from "../../hooks/useApi";
+import { showErrorToast } from "../../utils/toast-utils";
 
 const MyCart = () => {
   const { fetchData } = useAPI();
@@ -86,7 +87,27 @@ const MyCart = () => {
           body: payload
         });
         const data = res?.data || res;
-        if (!isCancelled && data && data.subtotal !== undefined) {
+        if (isCancelled || !data) return;
+
+        // A product that was deleted, unpublished or unapproved after it was added: drop it from
+        // the cart and tell the customer, instead of carrying it to a checkout that will refuse it.
+        const gone: Array<{ productId: string }> = Array.isArray(data.unavailableItems)
+          ? (data.unavailableItems as Array<{ productId: string; code?: string }>).filter((u) => u?.code === "PRODUCT_UNAVAILABLE")
+          : [];
+        if (gone.length > 0) {
+          const goneIds = new Set(gone.map((u) => String(u.productId)));
+          const removed = cartItems.filter((it) => goneIds.has(String(it.id)));
+          removed.forEach((it) => removeFromCart(it));
+          if (removed.length > 0) {
+            const names = removed.map((it) => it.name).filter(Boolean).join(", ");
+            showErrorToast(
+              `${names || "An item"} ${removed.length === 1 ? "is" : "are"} no longer available and ${removed.length === 1 ? "was" : "were"} removed from your cart.`
+            );
+            return; // the cart change triggers a fresh preview
+          }
+        }
+
+        if (data.subtotal !== undefined) {
           setServerSubtotal(Number(data.subtotal) || 0);
         }
       } catch {
