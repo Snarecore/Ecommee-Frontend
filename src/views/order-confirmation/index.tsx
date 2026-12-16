@@ -699,13 +699,9 @@ const OrderConfirmationView: React.FC<OrderConfirmationViewProps> = ({ orderId }
         {/* Guest Account Claim Card */}
         {claimToken && !user && !isClaimed && (
           <div className="bg-gradient-to-r from-emerald-50 to-teal-50 border border-emerald-200 rounded-2xl p-5 shadow-sm space-y-3">
-            <div className="flex items-center gap-2 text-emerald-800 font-bold text-sm">
-              <FaShieldAlt className="text-emerald-600" />
+            <div className="text-emerald-800 font-bold text-sm">
               <span>Save Your Account & Track Easily</span>
             </div>
-            <p className="text-xs text-emerald-700">
-              Set a password now to create an account for your verified phone number. You can log in anytime to view your complete order history!
-            </p>
             <div className="flex flex-col sm:flex-row gap-2 pt-1">
               <input
                 type="password"

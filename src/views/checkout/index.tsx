@@ -25,7 +25,6 @@ import {
   FaUser,
   FaStickyNote,
   FaExclamationTriangle,
-  FaShieldAlt,
   FaArrowLeft,
   FaLock
 } from "react-icons/fa";
@@ -993,23 +992,16 @@ const CheckoutView = () => {
               <button
                 type="submit"
                 disabled={isSubmitting || !canPlaceOrder}
-                className="w-full py-4 bg-[var(--color-green-primary)] hover:opacity-95 text-white font-bold text-lg rounded-full shadow-md transition-all duration-300 disabled:opacity-50 cursor-pointer flex items-center justify-center gap-2"
+                className="w-full py-2.5 bg-[var(--color-green-primary)] hover:opacity-95 text-white font-bold text-base rounded-full shadow-md transition-all duration-300 disabled:opacity-50 cursor-pointer flex items-center justify-center"
               >
                 {isSubmitting ? (
                   "Processing Order..."
+                ) : paymentMethod === "Online" ? (
+                  `Pay Now (${formatAmount(grandTotal)})`
                 ) : (
-                  <>
-                    <FaShieldAlt />{" "}
-                    {paymentMethod === "Online"
-                      ? `Pay Now (${formatAmount(grandTotal)})`
-                      : `Place Order (${formatAmount(grandTotal)})`}
-                  </>
+                  `Place Order (${formatAmount(grandTotal)})`
                 )}
               </button>
-
-              <p className="text-center text-xs text-gray-400 flex items-center justify-center gap-1">
-                <FaShieldAlt className="text-emerald-500" /> Safe & Secure Checkout Guarantee
-              </p>
             </div>
           </div>
         </form>
