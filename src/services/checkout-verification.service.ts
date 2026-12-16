@@ -1,4 +1,25 @@
-import { postData, getData } from './api-service';
+import { postData, getData, ApiErrorResponse } from './api-service';
+
+/** Thrown when the verification API answers with an error, so callers can show the real reason. */
+export class VerificationApiError extends Error {
+    constructor(message: string, readonly status?: number) {
+        super(message);
+        this.name = 'VerificationApiError';
+    }
+}
+
+const isApiError = (res: unknown): res is ApiErrorResponse =>
+    Boolean(res && typeof res === 'object' && (res as ApiErrorResponse).error === true);
+
+/** api-service never throws; it returns { error, status, message }. Turn that into an exception. */
+const unwrap = <T>(res: unknown, fallbackMessage: string): T => {
+    if (isApiError(res)) {
+        throw new VerificationApiError(res.message || fallbackMessage, res.status);
+    }
+    const data = (res as { data?: T })?.data ?? (res as T);
+    if (!data) throw new VerificationApiError(fallbackMessage);
+    return data;
+};
 
 export interface VerificationConfigResponse {
     requireCheckoutOtp: boolean;
@@ -26,10 +47,10 @@ export interface VerificationConfirmResponse {
 export class CheckoutVerificationService {
     static async getConfig(): Promise<VerificationConfigResponse> {
         try {
-            const res: any = await getData({
+            const res = await getData<VerificationConfigResponse>({
                 url: 'checkout-verification/config'
             });
-            return res?.data || res;
+            return unwrap<VerificationConfigResponse>(res, 'Verification config unavailable');
         } catch {
             return {
                 requireCheckoutOtp: true,
@@ -41,11 +62,15 @@ export class CheckoutVerificationService {
     }
 
     static async startChallenge(phone: string): Promise<VerificationStartResponse> {
-        const res: any = await postData({
+        const res = await postData<VerificationStartResponse>({
             url: 'checkout-verification/start',
             body: { phone }
         });
-        return res?.data || res;
+        const data = unwrap<VerificationStartResponse>(res, 'Could not send the verification code. Please try again.');
+        if (!data.challengeId || !data.provider) {
+            throw new VerificationApiError('Could not send the verification code. Please try again.');
+        }
+        return data;
     }
 
     static async confirmVerification(params: {
@@ -54,11 +79,15 @@ export class CheckoutVerificationService {
         otpCode?: string;
         challengeId?: string;
     }): Promise<VerificationConfirmResponse> {
-        const res: any = await postData({
+        const res = await postData<VerificationConfirmResponse>({
             url: 'checkout-verification/confirm',
             body: params
         });
-        return res?.data || res;
+        const data = unwrap<VerificationConfirmResponse>(res, 'Verification failed. Please check the code and try again.');
+        if (!data.verificationId) {
+            throw new VerificationApiError('Verification failed. Please check the code and try again.');
+        }
+        return data;
     }
 
     static async claimGuestAccount(params: {

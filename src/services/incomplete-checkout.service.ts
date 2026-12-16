@@ -1,3 +1,5 @@
+import { getApiBaseUrl } from '@/config/env';
+
 /**
  * Incomplete Checkout Tracker for Storefront
  * Securely maintains session token and tracks customer intent without blocking UI.
@@ -36,85 +38,91 @@ export interface TrackCheckoutParams {
     email?: string;
     address?: string;
     city?: string;
-    items: Array<{ productId: string; variantId?: string; quantity: number }>;
+    items: Array<{ productId: string; size?: string; quantity: number }>;
     source?: string;
 }
 
-let debounceTimer: any = null;
+const TRACK_DEBOUNCE_MS = 1500;
+let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+
+/**
+ * A draft is only worth recovering once the customer has typed a complete, valid mobile number:
+ * that is the field the store needs to follow up, and it keeps half-typed input off the server.
+ * The checkout form tells the customer that these details are saved.
+ */
+const isTrackable = (params: TrackCheckoutParams): boolean =>
+    Array.isArray(params.items) && params.items.length > 0 && isValidBDMobile(params.phone);
+
+export function isValidBDMobile(phone?: string): boolean {
+    const cleaned = (phone || '').replace(/[\s\-()]/g, '');
+    return /^(?:\+?880|0)?1[3-9]\d{8}$/.test(cleaned);
+}
 
 export function trackCheckoutDraft(params: TrackCheckoutParams): void {
     if (typeof window === 'undefined') return;
-    const sessionToken = getOrCreateCheckoutSessionToken();
-    if (!sessionToken || !params.items || params.items.length === 0) return;
-
-    // Only track if meaningful interaction occurred (at least phone or name entered)
-    const hasMeaningfulInput = Boolean(
-        (params.phone && params.phone.trim().length >= 3) ||
-        (params.name && params.name.trim().length >= 2) ||
-        (params.address && params.address.trim().length >= 3)
-    );
-
-    if (!hasMeaningfulInput) return;
-
     if (debounceTimer) {
         clearTimeout(debounceTimer);
+        debounceTimer = null;
     }
+    if (!isTrackable(params)) return;
+
+    const sessionToken = getOrCreateCheckoutSessionToken();
+    if (!sessionToken) return;
 
     debounceTimer = setTimeout(() => {
-        executeTrackPayload(sessionToken, params);
-    }, 1500);
+        debounceTimer = null;
+        sendTrackPayload(sessionToken, params, false);
+    }, TRACK_DEBOUNCE_MS);
 }
 
+/** Sends a pending draft immediately (e.g. when the page is being hidden). */
 export function flushCheckoutDraft(params: TrackCheckoutParams): void {
     if (typeof window === 'undefined') return;
     if (debounceTimer) {
         clearTimeout(debounceTimer);
         debounceTimer = null;
     }
+    if (!isTrackable(params)) return;
+
     const sessionToken = getOrCreateCheckoutSessionToken();
-    if (!sessionToken || !params.items || params.items.length === 0) return;
+    if (sessionToken) sendTrackPayload(sessionToken, params, true);
+}
 
-    const hasMeaningfulInput = Boolean(
-        (params.phone && params.phone.trim().length >= 3) ||
-        (params.name && params.name.trim().length >= 2)
-    );
-
-    if (hasMeaningfulInput) {
-        executeTrackPayload(sessionToken, params, true);
+/** Drops a scheduled draft, e.g. once the order has been placed. */
+export function cancelPendingCheckoutDraft(): void {
+    if (debounceTimer) {
+        clearTimeout(debounceTimer);
+        debounceTimer = null;
     }
 }
 
-function executeTrackPayload(sessionToken: string, params: TrackCheckoutParams, keepalive: boolean = false): void {
-    try {
-        const payload = {
-            sessionToken,
-            customer: {
-                name: params.name?.trim() || undefined,
-                phone: params.phone?.trim() || undefined,
-                email: params.email?.trim() || undefined,
-                address: params.address?.trim() || undefined,
-                city: params.city?.trim() || undefined,
-            },
-            items: params.items.map((it) => ({
-                productId: it.productId,
-                variantId: it.variantId || undefined,
-                quantity: it.quantity || 1,
-            })),
-            source: params.source || (typeof window !== 'undefined' ? window.location.pathname : 'Website checkout'),
-        };
+function sendTrackPayload(sessionToken: string, params: TrackCheckoutParams, keepalive: boolean): void {
+    const payload = {
+        sessionToken,
+        customer: {
+            name: params.name?.trim() || undefined,
+            phone: params.phone?.trim() || undefined,
+            email: params.email?.trim() || undefined,
+            address: params.address?.trim() || undefined,
+            city: params.city?.trim() || undefined,
+        },
+        items: params.items.map((it) => ({
+            productId: it.productId,
+            size: it.size || undefined,
+            quantity: it.quantity || 1,
+        })),
+        source: params.source || window.location.pathname,
+    };
 
-        const baseUrl = process.env.NEXT_PUBLIC_API_BASE_URL || 'http://localhost:5000/api/v1/';
-        const normalizedUrl = baseUrl.endsWith('/') ? `${baseUrl}incomplete-checkouts/track` : `${baseUrl}/incomplete-checkouts/track`;
-
-        fetch(normalizedUrl, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(payload),
-            keepalive,
-        }).catch(() => {
-            // Non-blocking best-effort
-        });
-    } catch {
-        // Non-blocking best-effort
-    }
+    // Same base URL and cookie handling as every other API call, so a signed-in customer's
+    // draft is linked to their account. keepalive lets the request finish while the page unloads.
+    fetch(`${getApiBaseUrl()}/incomplete-checkouts/track`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify(payload),
+        keepalive,
+    }).catch(() => {
+        // Best effort: tracking must never block or break checkout.
+    });
 }

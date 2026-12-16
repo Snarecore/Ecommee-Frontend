@@ -12,6 +12,8 @@ interface CartItemInput {
 interface CouponInputProps {
   items: CartItemInput[];
   deliveryZone?: string;
+  /** Customer phone, so a guest who already used a per-customer coupon is told before ordering. */
+  phone?: string;
   onCouponApplied: (res: {
     valid: boolean;
     couponCode: string;
@@ -27,6 +29,7 @@ interface CouponInputProps {
 const CouponInput: React.FC<CouponInputProps> = ({
   items,
   deliveryZone = "dhaka",
+  phone,
   onCouponApplied,
   onCouponRemoved,
   appliedCouponCode,
@@ -57,7 +60,8 @@ const CouponInput: React.FC<CouponInputProps> = ({
           productId: i.productId,
           quantity: Number(i.quantity) || 1
         })),
-        deliveryZone
+        deliveryZone,
+        phone: phone?.trim() || undefined
       };
 
       const token = getUserToken();

@@ -1,6 +1,6 @@
 'use client';
 import Image from "next/image";
-import useCart from "../../hooks/useCart";
+import useCart, { getCartLineKey } from "../../hooks/useCart";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
 import { TbArrowBackUp } from "react-icons/tb";
@@ -23,6 +23,7 @@ import { finalPrice, formatImageUrl } from "../../utils/product-utils";
 import { isProductOutOfStock, isSizeOutOfStock } from "../../utils/stock-utils";
 import { postData } from "../../services/api-service";
 import { getUserToken } from "../../hooks/useApi";
+import { showErrorToast } from "../../utils/toast-utils";
 
 const MyCart = () => {
   const { fetchData } = useAPI();
@@ -86,7 +87,27 @@ const MyCart = () => {
           body: payload
         });
         const data = res?.data || res;
-        if (!isCancelled && data && data.subtotal !== undefined) {
+        if (isCancelled || !data) return;
+
+        // A product that was deleted, unpublished or unapproved after it was added: drop it from
+        // the cart and tell the customer, instead of carrying it to a checkout that will refuse it.
+        const gone: Array<{ productId: string }> = Array.isArray(data.unavailableItems)
+          ? (data.unavailableItems as Array<{ productId: string; code?: string }>).filter((u) => u?.code === "PRODUCT_UNAVAILABLE")
+          : [];
+        if (gone.length > 0) {
+          const goneIds = new Set(gone.map((u) => String(u.productId)));
+          const removed = cartItems.filter((it) => goneIds.has(String(it.id)));
+          removed.forEach((it) => removeFromCart(it));
+          if (removed.length > 0) {
+            const names = removed.map((it) => it.name).filter(Boolean).join(", ");
+            showErrorToast(
+              `${names || "An item"} ${removed.length === 1 ? "is" : "are"} no longer available and ${removed.length === 1 ? "was" : "were"} removed from your cart.`
+            );
+            return; // the cart change triggers a fresh preview
+          }
+        }
+
+        if (data.subtotal !== undefined) {
           setServerSubtotal(Number(data.subtotal) || 0);
         }
       } catch {
@@ -167,7 +188,7 @@ const MyCart = () => {
 
                       return (
                         <div
-                          key={item.id + (item.selectedSize || "")}
+                          key={getCartLineKey(item)}
                           className="bg-white rounded-2xl border border-neutral-200/80 p-3.5 sm:p-4 shadow-xs flex flex-col md:grid md:grid-cols-12 items-start md:items-center gap-3 sm:gap-4 transition-all duration-200 hover:border-neutral-300"
                         >
                           {/* Product Details */}
@@ -236,7 +257,7 @@ const MyCart = () => {
                           <div className="w-full md:col-span-2 flex items-center justify-between md:justify-center pt-2 md:pt-0 border-t md:border-t-0 border-neutral-100">
                             <div className="flex items-center border border-neutral-200 rounded-xl overflow-hidden bg-neutral-50/50 shadow-xs">
                               <button
-                                onClick={() => decreaseQuantity(item.id)}
+                                onClick={() => decreaseQuantity(item)}
                                 className="px-3 py-1.5 hover:bg-neutral-200/60 active:scale-95 text-neutral-700 font-bold text-sm transition-all cursor-pointer"
                               >
                                 -
@@ -245,7 +266,7 @@ const MyCart = () => {
                                 {item.quantity}
                               </span>
                               <button
-                                onClick={() => increaseQuantity(item.id)}
+                                onClick={() => increaseQuantity(item)}
                                 className="px-3 py-1.5 hover:bg-neutral-200/60 active:scale-95 text-neutral-700 font-bold text-sm transition-all cursor-pointer"
                               >
                                 +

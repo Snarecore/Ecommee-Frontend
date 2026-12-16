@@ -30,6 +30,8 @@ import { useAtomValue, useSetAtom } from "jotai";
 import { userAtom, persistUserSession, stripAuthTokens } from "@/store/user-store";
 import { getGuestOrderHeaders } from "@/utils/guest-order-token";
 import { CheckoutVerificationService } from "@/services/checkout-verification.service";
+import { clearCheckoutAttempt, getCheckoutAttempt, isAttemptOrder } from "@/services/checkout-attempt.service";
+import { clearCheckoutSessionToken } from "@/services/incomplete-checkout.service";
 
 import { useSocket } from "@/hooks/useSocket";
 import { SocketEvent, OrderStatusUpdatedPayload } from "@/types/socket.types";
@@ -40,7 +42,7 @@ interface OrderConfirmationViewProps {
 
 const OrderConfirmationView: React.FC<OrderConfirmationViewProps> = ({ orderId }) => {
   const router = useRouter();
-  const { restoreCart } = useCart();
+  const { restoreCart, clearCart } = useCart();
   const user = useAtomValue(userAtom);
   const setUser = useSetAtom(userAtom);
   const [order, setOrder] = useState<Order | null>(null);
@@ -58,11 +60,32 @@ const OrderConfirmationView: React.FC<OrderConfirmationViewProps> = ({ orderId }
 
   useEffect(() => {
     if (typeof window !== "undefined") {
-      const token = sessionStorage.getItem("accountClaimToken")
-        || (orderId ? sessionStorage.getItem(`guest_claim_token_${orderId}`) : null);
+      // Claim tokens are stored per order, so a second guest order in this tab never picks up
+      // the first order's token.
+      const token = orderId ? sessionStorage.getItem(`guest_claim_token_${orderId}`) : null;
       if (token) setClaimToken(token);
     }
   }, [orderId]);
+
+  // Returning from an external payment gateway: the cart was kept when the customer left, and is
+  // emptied only once the server reports the payment as captured. A failed or cancelled payment
+  // leaves the cart (and the checkout attempt, for a retry on the same order) untouched.
+  useEffect(() => {
+    if (!order) return;
+    const attempt = getCheckoutAttempt();
+    if (!attempt?.awaitingGatewayPayment || !isAttemptOrder(attempt, { id: order.id, orderId: order.orderId })) return;
+
+    const paymentCaptured =
+      order.paymentStatus === "Paid" ||
+      order.paymentStatus === "Review Required" ||
+      order.paymentStatus === "Processing";
+    if (!paymentCaptured) return;
+
+    clearCart();
+    clearCheckoutSessionToken();
+    clearCheckoutAttempt();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [order?.id, order?.orderId, order?.paymentStatus]);
 
   const handleClaimAccount = async () => {
     if (!claimToken || claimPassword.length < 6) return;
@@ -76,7 +99,6 @@ const OrderConfirmationView: React.FC<OrderConfirmationViewProps> = ({ orderId }
         showSuccessToast("Account created successfully! You are now logged in.");
         setIsClaimed(true);
         if (typeof window !== "undefined") {
-          sessionStorage.removeItem("accountClaimToken");
           if (orderId) sessionStorage.removeItem(`guest_claim_token_${orderId}`);
         }
         if ((res as any).user) {

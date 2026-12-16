@@ -49,6 +49,8 @@ interface GetResponseProps {
     refetchInterval?: number;
     showToast?: boolean;
     staleTime?: number;
+    /** Server-rendered first response (SSR/SEO); used instead of a first client fetch. */
+    initialData?: unknown;
 }
 
 interface ValidationProps {
@@ -167,7 +169,8 @@ export const useAPI = () => {
         refetchOnMount = true,
         refetchInterval,
         showToast = true,
-        staleTime = 0
+        staleTime = 0,
+        initialData
     }: GetResponseProps) => {
         const {
             data: response,
@@ -182,7 +185,8 @@ export const useAPI = () => {
             refetchOnMount,
             staleTime,
             refetchInterval,
-            enabled
+            enabled,
+            ...(initialData !== undefined ? { initialData: initialData as PaginateApiResponse<T> } : {})
         });
 
         let data: T[] = [];

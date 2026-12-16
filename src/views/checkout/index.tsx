@@ -6,14 +6,11 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useAtomValue } from "jotai";
 import { userAtom } from "@/store/user-store";
-import useCart from "@/hooks/useCart";
+import useCart, { getCartLineKey } from "@/hooks/useCart";
 import { finalPrice, formatImageUrl } from "@/utils/product-utils";
 import { isProductOutOfStock, isSizeOutOfStock } from "@/utils/stock-utils";
-import {
-  calculateDeliveryZoneAndFee,
-  OrderItem,
-  PaymentMethod
-} from "@/utils/order-service";
+import { PaymentMethod } from "@/utils/order-service";
+import { BD_DISTRICTS, toDistrict } from "@/constants/bd-districts";
 import apiConfig from "@/config/api.json";
 import { postData } from "@/services/api-service";
 import { getUserToken } from "@/hooks/useApi";
@@ -42,13 +39,23 @@ import {
   getOrCreateCheckoutSessionToken,
   clearCheckoutSessionToken,
   trackCheckoutDraft,
-  flushCheckoutDraft
+  flushCheckoutDraft,
+  cancelPendingCheckoutDraft
 } from "@/services/incomplete-checkout.service";
+import {
+  buildCheckoutFingerprint,
+  getOrStartCheckoutAttempt,
+  recordAttemptOrder,
+  markAwaitingGatewayPayment,
+  clearCheckoutAttempt,
+  CheckoutAttempt,
+  CheckoutAttemptOrder
+} from "@/services/checkout-attempt.service";
 
 const CheckoutView = () => {
   const router = useRouter();
   const user = useAtomValue(userAtom);
-  const { cartItems, clearCart } = useCart();
+  const { cartItems, clearCart, removeFromCart } = useCart();
   
   const stripeCardRef = React.useRef<StripeCardSectionRef>(null);
 
@@ -88,7 +95,8 @@ const CheckoutView = () => {
   const [phone, setPhone] = useState((user as any)?.phone || "");
   const [email, setEmail] = useState((user as any)?.email || "");
   const [address, setAddress] = useState((user as any)?.address || "");
-  const [city, setCity] = useState((user as any)?.city || "Dhaka");
+  // District from the fixed list: the server prices delivery by exact district.
+  const [city, setCity] = useState(toDistrict((user as any)?.city) || "Dhaka");
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>("COD");
   const [specialNote, setSpecialNote] = useState("");
 
@@ -114,19 +122,25 @@ const CheckoutView = () => {
       if (u.phone && !phone) setPhone(u.phone);
       if (u.email && !email) setEmail(u.email);
       if (u.address && !address) setAddress(u.address);
-      if (u.city && !city) setCity(u.city);
+      if (u.city && !city) setCity(toDistrict(u.city));
     }
   }, [user]);
 
   // Server-authoritative Price & Delivery Calculation (Backend SSOT)
+  // The order is placed only against a server-calculated total. If the preview fails we do not
+  // fall back to a local estimate: the customer would see one amount and be charged another.
   const [serverCalculation, setServerCalculation] = useState<{
     subtotal: number;
     deliveryCharge: number;
     deliveryZone: "inside_dhaka" | "outside_dhaka";
     discountAmount: number;
     totalAmount: number;
+    canCheckout: boolean;
+    unavailableItems: Array<{ productId: string; size?: string; code: string; message: string }>;
   } | null>(null);
   const [isCalculatingPrice, setIsCalculatingPrice] = useState(false);
+  const [previewFailed, setPreviewFailed] = useState(false);
+  const [previewRetryKey, setPreviewRetryKey] = useState(0);
 
   useEffect(() => {
     if (!isMounted || cartItems.length === 0) return;
@@ -134,6 +148,7 @@ const CheckoutView = () => {
     let isCancelled = false;
     const fetchServerCalculation = async () => {
       setIsCalculatingPrice(true);
+      setPreviewFailed(false);
       try {
         const payload = {
           items: cartItems.map((item) => ({
@@ -142,6 +157,7 @@ const CheckoutView = () => {
             size: item.selectedSize
           })),
           city: city.trim(),
+          phone: phone.trim() || undefined,
           couponCode: appliedCoupon?.couponCode || undefined
         };
         const token = getUserToken();
@@ -155,13 +171,21 @@ const CheckoutView = () => {
           setServerCalculation({
             subtotal: Number(data.subtotal) || 0,
             deliveryCharge: Number(data.deliveryCharge) || 0,
-            deliveryZone: data.deliveryZone || (city.toLowerCase().includes("dhaka") ? "inside_dhaka" : "outside_dhaka"),
+            deliveryZone: data.deliveryZone === "inside_dhaka" ? "inside_dhaka" : "outside_dhaka",
             discountAmount: Number(data.discountAmount) || 0,
-            totalAmount: Number(data.totalAmount) || 0
+            totalAmount: Number(data.totalAmount) || 0,
+            canCheckout: data.canCheckout !== false,
+            unavailableItems: Array.isArray(data.unavailableItems) ? data.unavailableItems : []
           });
+        } else if (!isCancelled) {
+          setServerCalculation(null);
+          setPreviewFailed(true);
         }
       } catch (err) {
-        // Fallback seamlessly to local calculation if endpoint is temporarily unavailable
+        if (!isCancelled) {
+          setServerCalculation(null);
+          setPreviewFailed(true);
+        }
       } finally {
         if (!isCancelled) setIsCalculatingPrice(false);
       }
@@ -172,31 +196,33 @@ const CheckoutView = () => {
     return () => {
       isCancelled = true;
     };
-  }, [cartItems, city, appliedCoupon, isMounted]);
+    // phone is read for the guest coupon-limit check; re-pricing on every keystroke is not needed.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cartItems, city, appliedCoupon, isMounted, previewRetryKey]);
 
-  // Fallback local subtotal calculation
-  const fallbackSubtotal = cartItems.reduce((sum, item) => {
-    const unit = finalPrice({
-      price: Number(item.price) || 0,
-      discountType: item.discountType,
-      discountAmount: item.discountAmount ?? 0
-    });
-    return sum + unit * (item.quantity ?? 1);
-  }, 0);
+  // Totals shown and charged come only from the server.
+  const cartSubtotal = serverCalculation?.subtotal ?? 0;
+  const deliveryCharge = serverCalculation?.deliveryCharge ?? 0;
+  const deliveryZone = serverCalculation?.deliveryZone ?? (city === "Dhaka" ? "inside_dhaka" : "outside_dhaka");
+  const couponDiscount = serverCalculation?.discountAmount ?? 0;
+  const grandTotal = serverCalculation?.totalAmount ?? 0;
+  const unavailableItems = serverCalculation?.unavailableItems ?? [];
+  const pricingReady = Boolean(serverCalculation) && !isCalculatingPrice && !previewFailed;
+  const canPlaceOrder = pricingReady && serverCalculation!.canCheckout && Boolean(city);
+  const formatAmount = (n: number) => (pricingReady ? `৳${n.toFixed(2)}` : "…");
 
-  const fallbackDelivery = calculateDeliveryZoneAndFee(city);
+  const removeUnavailableItems = () => {
+    const blocked = new Set(unavailableItems.map((u) => `${u.productId}::${u.size || ""}`));
+    const blockedProducts = new Set(unavailableItems.filter((u) => u.code === "PRODUCT_UNAVAILABLE").map((u) => u.productId));
+    cartItems
+      .filter((it) => blockedProducts.has(it.id) || blocked.has(`${it.id}::${it.selectedSize || ""}`))
+      .forEach((it) => removeFromCart(it));
+    showSuccessToast("Unavailable items removed from your cart.");
+  };
 
-  // Authoritative calculations from backend first, with local fallback
-  const cartSubtotal = serverCalculation?.subtotal ?? fallbackSubtotal;
-  const deliveryCharge = serverCalculation?.deliveryCharge ?? fallbackDelivery.deliveryCharge;
-  const deliveryZone = serverCalculation?.deliveryZone ?? fallbackDelivery.deliveryZone;
-  const couponDiscount = serverCalculation?.discountAmount ?? (appliedCoupon ? appliedCoupon.discountAmount : 0);
-  const grandTotal = serverCalculation?.totalAmount ?? Math.max(0, cartSubtotal + deliveryCharge - couponDiscount);
-
-  // Debounced Incomplete Checkout Tracking
-  useEffect(() => {
-    if (!isMounted || cartItems.length === 0 || orderSubmitted) return;
-    trackCheckoutDraft({
+  // Debounced Incomplete Checkout Tracking (starts once a valid mobile number is entered)
+  const checkoutDraft = React.useMemo(
+    () => ({
       name,
       phone,
       email,
@@ -204,266 +230,238 @@ const CheckoutView = () => {
       city,
       items: cartItems.map((it) => ({
         productId: it.id,
-        variantId: it.selectedSize || undefined,
+        size: it.selectedSize || undefined,
         quantity: it.quantity ?? 1
       }))
-    });
-  }, [name, phone, email, address, city, cartItems, isMounted, orderSubmitted]);
+    }),
+    [name, phone, email, address, city, cartItems]
+  );
 
-  // Execute order submission
-  const executeOrderSubmission = async (overrideVerificationId?: string) => {
+  useEffect(() => {
+    if (!isMounted || cartItems.length === 0 || orderSubmitted) return;
+    trackCheckoutDraft(checkoutDraft);
+  }, [checkoutDraft, cartItems.length, isMounted, orderSubmitted]);
+
+  // Send a pending draft right away if the customer leaves before the debounce fires.
+  useEffect(() => {
+    if (!isMounted || orderSubmitted) return;
+    const onHide = () => {
+      if (document.visibilityState === "hidden") flushCheckoutDraft(checkoutDraft);
+    };
+    document.addEventListener("visibilitychange", onHide);
+    return () => document.removeEventListener("visibilitychange", onHide);
+  }, [checkoutDraft, isMounted, orderSubmitted]);
+
+  // Synchronous guard: React state updates are async, so a fast double click could otherwise
+  // start two submissions before `isSubmitting` re-renders the button as disabled.
+  const submitLockRef = React.useRef(false);
+
+  const notifyAdminTabs = () => {
+    if (typeof window === "undefined" || !("BroadcastChannel" in window)) return;
+    try {
+      const bc = new BroadcastChannel("fashion_time_admin_notifications");
+      bc.postMessage({ type: "NEW_ADMIN_NOTIF_AVAILABLE" });
+      bc.close();
+    } catch {}
+  };
+
+  /** Order is placed and needs no further payment step in this tab: empty the cart and end the attempt. */
+  const completeCheckout = () => {
+    setOrderSubmitted(true);
+    cancelPendingCheckoutDraft();
+    clearCart();
+    clearCheckoutSessionToken();
+    clearCheckoutAttempt();
+    notifyAdminTabs();
+  };
+
+  const storeGuestOrderTokens = (created: any, orderIds: string[]) => {
+    if (typeof window === "undefined") return;
+    try {
+      for (const ref of orderIds) {
+        if (created?.guestAccessToken) sessionStorage.setItem(`guest_order_token_${ref}`, created.guestAccessToken);
+        if (created?.accountClaimToken) sessionStorage.setItem(`guest_claim_token_${ref}`, created.accountClaimToken);
+      }
+    } catch {}
+  };
+
+  /**
+   * Creates the order at most once per checkout attempt. Retries after a failed card or gateway
+   * step reuse the stored order; a lost response is answered by the server's idempotency replay.
+   */
+  const ensureOrderForAttempt = async (
+    attempt: CheckoutAttempt,
+    verificationId?: string
+  ): Promise<{ attempt: CheckoutAttempt; order: CheckoutAttemptOrder }> => {
+    if (attempt.order) return { attempt, order: attempt.order };
+
+    const response: any = await postData({
+      url: apiConfig.customer.createOrderUrl || "orders",
+      token: getUserToken(),
+      body: {
+        idempotencyKey: attempt.idempotencyKey,
+        paymentMethod,
+        // Order-first flow marker; the server never trusts client prices or gateway ids.
+        paymentIntentId: paymentMethod === "COD" ? "COD" : paymentMethod === "SSLCOMMERZ" ? "SSLCOMMERZ" : "PENDING_STRIPE",
+        items: cartItems.map((item) => ({
+          productId: item.id,
+          quantity: item.quantity ?? 1,
+          size: item.selectedSize || undefined
+        })),
+        name: name.trim(),
+        phone: phone.trim(),
+        email: email.trim() || undefined,
+        address: address.trim(),
+        shippingAddress: {
+          name: name.trim(),
+          phone: phone.trim(),
+          email: email.trim() || undefined,
+          address: address.trim(),
+          city: city.trim() || "Dhaka"
+        },
+        specialNote: specialNote.trim() || undefined,
+        couponCode: appliedCoupon?.couponCode || undefined,
+        verificationId: verificationId || undefined,
+        checkoutSessionToken: getOrCreateCheckoutSessionToken()
+      }
+    });
+
+    if (!response || response.error) {
+      throw new Error(response?.message || "Order creation failed on server. Please try again.");
+    }
+
+    const created = response?.data || response;
+    if (!created?.id) {
+      throw new Error("Order was not accepted by server. Please try again.");
+    }
+
+    const order: CheckoutAttemptOrder = { id: created.id, orderId: created.orderId };
+    storeGuestOrderTokens(created, [order.id, order.orderId].filter(Boolean) as string[]);
+    return { attempt: recordAttemptOrder(attempt, order), order };
+  };
+
+  const payWithStripe = async (order: CheckoutAttemptOrder) => {
+    // Re-initialising an order with a live Stripe attempt returns that same PaymentIntent.
+    const stripeInitRes: any = await postData({
+      url: "payments/stripe/init",
+      token: getUserToken(),
+      headers: getGuestOrderHeaders(order.id),
+      body: { orderId: order.id }
+    });
+    const initData = stripeInitRes?.data || stripeInitRes;
+    const clientSecret = stripeInitRes?.error ? undefined : initData?.clientSecret;
+    if (!clientSecret) {
+      throw new Error(stripeInitRes?.message || "Failed to initialize card payment. Please try again.");
+    }
+    if (!stripeCardRef.current) {
+      throw new Error("Card details missing. Please enter your card information.");
+    }
+
+    const stripeResult = await stripeCardRef.current.confirmPayment(clientSecret, {
+      name: name.trim() || "Customer",
+      email: email.trim() || user?.email || undefined,
+      phone: phone.trim() || undefined,
+      address: { line1: address.trim() || undefined, city: city.trim() || undefined }
+    });
+
+    if (stripeResult.error) {
+      // Keep the cart and the order: the customer can fix the card and retry the same order.
+      throw new Error(stripeResult.error.message || "Card payment confirmation failed.");
+    }
+    const status = stripeResult.paymentIntent?.status;
+    if (status !== "succeeded" && status !== "processing") {
+      throw new Error("Card payment could not be completed. Please try again.");
+    }
+
+    completeCheckout();
+    showSuccessToast("Payment successful! Your order has been placed.");
+    router.push(`/order-confirmation/${order.id}`);
+  };
+
+  const payWithSslCommerz = async (attempt: CheckoutAttempt, order: CheckoutAttemptOrder) => {
+    // First visit to the gateway starts a session; coming back after a failed or cancelled
+    // payment uses the retry endpoint, which also revives an expired order when stock allows.
+    const initRes: any = attempt.awaitingGatewayPayment
+      ? await postData({
+          url: `payments/order/${order.id}/retry`,
+          token: getUserToken(),
+          headers: getGuestOrderHeaders(order.id),
+          body: {}
+        })
+      : await postData({
+          url: "payments/sslcommerz/init",
+          token: getUserToken(),
+          headers: getGuestOrderHeaders(order.id),
+          body: {
+            orderId: order.id,
+            customerName: name.trim(),
+            customerPhone: phone.trim(),
+            customerAddress: address.trim(),
+            customerCity: city.trim(),
+            frontendCallbackUrl: window.location.origin
+          }
+        });
+
+    const gatewayUrl = initRes?.error ? undefined : initRes?.gatewayPageUrl || initRes?.data?.gatewayPageUrl;
+    if (!gatewayUrl) {
+      throw new Error(initRes?.failedReason || initRes?.message || "Failed to start the SSLCommerz payment. Please try again.");
+    }
+
+    // The cart is kept until the order-confirmation page sees the payment confirmed by the
+    // server, so a cancelled or failed payment leaves the customer's cart intact.
+    markAwaitingGatewayPayment(attempt);
+    setOrderSubmitted(true);
+    cancelPendingCheckoutDraft();
+    window.location.href = gatewayUrl;
+  };
+
+  const executeOrderSubmission = async (verificationId?: string) => {
+    if (submitLockRef.current) return;
+    submitLockRef.current = true;
     setIsSubmitting(true);
     setPaymentError(null);
 
     try {
-      if (paymentMethod === "Online") {
-        if (!stripeCardRef.current || !stripeCardRef.current.isReady()) {
-          showErrorToast("Stripe payment gateway is initializing. Please try again in a moment.");
-          setIsSubmitting(false);
-          return;
-        }
+      if (paymentMethod === "Online" && (!stripeCardRef.current || !stripeCardRef.current.isReady())) {
+        showErrorToast("Card payment is still loading. Please try again in a moment.");
+        return;
       }
 
-      // Convert cart items to OrderItem structure
-      const orderItems: OrderItem[] = cartItems.map((item) => {
-        const unit = finalPrice({
-          price: Number(item.price) || 0,
-          discountType: item.discountType,
-          discountAmount: item.discountAmount ?? 0
-        });
-        return {
-          id: item.id || `item-${Math.random()}`,
-          productId: item.id,
-          productName: item.name,
-          productImage: item.featuredImage || "https://images.unsplash.com/photo-1596755094514-f87e34085b2c?w=500&auto=format&fit=crop&q=60",
-          price: unit,
-          quantity: item.quantity ?? 1
-        };
-      });
-
-      const backendProducts = cartItems.map((item) => ({
-        product: item.id,
-        id: item.id,
-        name: item.name || "Product",
-        productName: item.name,
-        quantity: item.quantity ?? 1,
-        price: finalPrice({
-          price: Number(item.price) || 0,
-          discountType: item.discountType,
-          discountAmount: item.discountAmount ?? 0
-        })
-      }));
-
-      const token = getUserToken();
-      const idempotencyKey = `idempotency_${Date.now()}_${Math.floor(1000 + Math.random() * 9000)}`;
-
-      const apiPayload: Record<string, any> = {
-        idempotencyKey,
-        paymentMethod,
+      const fingerprint = buildCheckoutFingerprint({
         items: cartItems.map((item) => ({
           productId: item.id,
-          quantity: item.quantity ?? 1,
-          size: item.selectedSize || (item as any).size || undefined
+          size: item.selectedSize || undefined,
+          quantity: item.quantity ?? 1
         })),
-        products: backendProducts,
-        paymentIntentId: paymentMethod === "COD" ? "COD" : paymentMethod === "SSLCOMMERZ" ? "SSLCOMMERZ" : "PENDING_STRIPE",
-        totalAmount: grandTotal,
-        subtotal: cartSubtotal,
-        deliveryCharge,
-        specialNote: specialNote.trim(),
-        name: name.trim(),
-        userId: user?.id || user?._id || undefined,
-        customerName: name.trim(),
-        phone: phone.trim(),
-        phoneNumber: phone.trim(),
-        customerPhone: phone.trim(),
-        email: email.trim(),
-        customerEmail: email.trim(),
-        address: address.trim(),
-        couponCode: appliedCoupon?.couponCode || undefined,
-        verificationId: overrideVerificationId || verifiedPhoneRecord?.verificationId || undefined,
-        shippingAddress: {
-          name: name.trim(),
-          phone: phone.trim(),
-          email: email.trim(),
-          address: address.trim(),
-          city: city.trim() || "Dhaka"
-        },
-        user: {
-          name: name.trim(),
-          phone: phone.trim(),
-          email: email.trim()
-        },
-        checkoutSessionToken: getOrCreateCheckoutSessionToken()
-      };
-
-      // 1. Order-First: Pre-create order and reserve stock first
-      const primaryUrl = apiConfig.customer.createOrderUrl || "orders";
-      const response: any = await postData({
-        url: primaryUrl,
-        token,
-        body: apiPayload
+        name,
+        phone,
+        email,
+        address,
+        city,
+        couponCode: appliedCoupon?.couponCode,
+        paymentMethod
       });
 
-      if (!response || response.error || (response.statusCode && response.statusCode >= 400)) {
-        throw new Error(response?.message || response?.error || "Order creation failed on server. Please try again.");
-      }
+      const { attempt, order } = await ensureOrderForAttempt(getOrStartCheckoutAttempt(fingerprint), verificationId);
 
-      const createdOrderData = response?.data || response;
-      const createdOrderId = createdOrderData?.id || createdOrderData?.orderId;
-      if (!createdOrderId) {
-        throw new Error("Order was not accepted by server. Please try again.");
-      }
-
-      // Preserve guest access token in session storage for guest recovery access
-      if (typeof window !== "undefined" && createdOrderData?.guestAccessToken) {
-        try {
-          if (createdOrderData.orderId) {
-            sessionStorage.setItem(`guest_order_token_${createdOrderData.orderId}`, createdOrderData.guestAccessToken);
-          }
-          if (createdOrderId) {
-            sessionStorage.setItem(`guest_order_token_${createdOrderId}`, createdOrderData.guestAccessToken);
-          }
-        } catch {}
-      }
-
-      // Preserve guest account claim token in session storage for 1-click registration
-      if (typeof window !== "undefined" && createdOrderData?.accountClaimToken) {
-        try {
-          sessionStorage.setItem("accountClaimToken", createdOrderData.accountClaimToken);
-          if (createdOrderData.orderId) {
-            sessionStorage.setItem(`guest_claim_token_${createdOrderData.orderId}`, createdOrderData.accountClaimToken);
-          }
-          if (createdOrderId) {
-            sessionStorage.setItem(`guest_claim_token_${createdOrderId}`, createdOrderData.accountClaimToken);
-          }
-        } catch {}
-      }
-
-      // 2. Stripe Payment Lifecycle (Order-First Flow)
       if (paymentMethod === "Online") {
-        const stripeInitRes: any = await postData({
-          url: "payments/stripe/init",
-          token,
-          headers: getGuestOrderHeaders(createdOrderId),
-          body: {
-            orderId: createdOrderId
-          }
-        });
-
-        const initData = stripeInitRes?.data || stripeInitRes;
-        const clientSecret = initData?.clientSecret;
-
-        if (!clientSecret) {
-          throw new Error(
-            initData?.message ||
-            stripeInitRes?.message ||
-            "Failed to initialize Stripe payment. Your order is pending; please retry from order history."
-          );
-        }
-
-        if (!stripeCardRef.current) {
-          throw new Error("Card details missing. Please enter your card information.");
-        }
-
-        const stripeResult = await stripeCardRef.current.confirmPayment(clientSecret, {
-          name: name.trim() || "Customer",
-          email: user?.email || undefined,
-          phone: phone.trim() || undefined,
-          address: {
-            line1: address.trim() || undefined,
-            city: city.trim() || undefined
-          }
-        });
-
-        if (stripeResult.error) {
-          // Do NOT clear cart; allow customer to fix card or retry
-          const errorMsg = stripeResult.error.message || "Card payment confirmation failed.";
-          setPaymentError(errorMsg);
-          showErrorToast(errorMsg);
-          setIsSubmitting(false);
-          return;
-        }
-
-        if (stripeResult.paymentIntent && (stripeResult.paymentIntent.status === "succeeded" || stripeResult.paymentIntent.status === "processing")) {
-          setOrderSubmitted(true);
-          clearCart();
-
-          // Instantly notify admin dashboard tabs if open
-          if (typeof window !== "undefined" && "BroadcastChannel" in window) {
-            try {
-              const bc = new BroadcastChannel("fashion_time_admin_notifications");
-              bc.postMessage({ type: "NEW_ADMIN_NOTIF_AVAILABLE" });
-              bc.close();
-            } catch {}
-          }
-
-          showSuccessToast("Payment successful! Your order has been placed.");
-          router.push(`/order-confirmation/${createdOrderId}?payment=processing`);
-          return;
-        } else {
-          const statusMsg = "Card payment could not be completed. Please try again.";
-          setPaymentError(statusMsg);
-          showErrorToast(statusMsg);
-          setIsSubmitting(false);
-          return;
-        }
+        await payWithStripe(order);
+        return;
       }
-
-      // 3. SSLCommerz Gateway Redirection Flow
       if (paymentMethod === "SSLCOMMERZ") {
-        try {
-          const initRes: any = await postData({
-            url: "payments/sslcommerz/init",
-            token,
-            headers: getGuestOrderHeaders(createdOrderId),
-            body: {
-              orderId: createdOrderId,
-              userId: user?.id || user?._id || undefined,
-              customerName: name.trim(),
-              customerPhone: phone.trim(),
-              customerAddress: address.trim(),
-              customerCity: city.trim(),
-              frontendCallbackUrl: typeof window !== "undefined" ? window.location.origin : undefined
-            }
-          });
-
-          const gatewayUrl = initRes?.gatewayPageUrl || initRes?.data?.gatewayPageUrl;
-          if (gatewayUrl) {
-            setOrderSubmitted(true);
-            clearCart();
-            window.location.href = gatewayUrl;
-            return;
-          } else {
-            throw new Error(initRes?.failedReason || initRes?.message || "Failed to initialize SSLCommerz payment session.");
-          }
-        } catch (gatewayErr: any) {
-          throw new Error(gatewayErr?.message || "Failed to connect to SSLCommerz payment gateway. Please try again.");
-        }
+        await payWithSslCommerz(attempt, order);
+        return;
       }
 
-      // 4. Cash on Delivery (COD) Flow
-      setOrderSubmitted(true);
-      clearCart();
-      clearCheckoutSessionToken();
-
-      // Instantly notify admin dashboard tabs if open
-      if (typeof window !== "undefined" && "BroadcastChannel" in window) {
-        try {
-          const bc = new BroadcastChannel("fashion_time_admin_notifications");
-          bc.postMessage({ type: "NEW_ADMIN_NOTIF_AVAILABLE" });
-          bc.close();
-        } catch {}
-      }
-
-      showSuccessToast(
-        "Order submitted successfully! Your order is now waiting for admin approval."
-      );
-      router.push(`/order-confirmation/${createdOrderId}`);
+      completeCheckout();
+      showSuccessToast("Order submitted successfully! Your order is now waiting for admin approval.");
+      router.push(`/order-confirmation/${order.id}`);
     } catch (err: any) {
-      // console.error("Order payment error:", err);
-      setPaymentError(err?.message || "Payment process failed. Please check your card details or try again.");
+      const message = err?.message || "Payment process failed. Please try again.";
+      setPaymentError(message);
+      showErrorToast(message);
     } finally {
+      submitLockRef.current = false;
       setIsSubmitting(false);
     }
   };
@@ -487,6 +485,18 @@ const CheckoutView = () => {
     }
     if (!address.trim()) {
       showErrorToast("Please enter your delivery address.");
+      return;
+    }
+    if (!city) {
+      showErrorToast("Please select your district.");
+      return;
+    }
+    if (!canPlaceOrder) {
+      showErrorToast(
+        unavailableItems.length > 0
+          ? "Some items in your cart can't be ordered. Remove them to continue."
+          : "Your total is still being calculated. Please wait a moment and try again."
+      );
       return;
     }
 
@@ -666,16 +676,30 @@ const CheckoutView = () => {
                     <label className="block text-xs font-semibold text-gray-700 mb-1">
                       City / District <span className="text-red-500">*</span>
                     </label>
-                    <input
-                      type="text"
+                    <select
                       required
-                      placeholder="e.g. Dhaka, Chittagong, Sylhet"
                       value={city}
                       onChange={(e) => setCity(e.target.value)}
-                      className="w-full border border-gray-200 rounded-lg p-2.5 text-xs sm:text-sm focus:outline-none focus:ring-2 focus:ring-[var(--color-green-primary)] transition"
-                    />
+                      className="w-full border border-gray-200 rounded-lg p-2.5 text-xs sm:text-sm bg-white focus:outline-none focus:ring-2 focus:ring-[var(--color-green-primary)] transition"
+                    >
+                      <option value="" disabled>
+                        Select your district
+                      </option>
+                      {BD_DISTRICTS.map((d) => (
+                        <option key={d} value={d}>
+                          {d}
+                        </option>
+                      ))}
+                    </select>
                   </div>
                 </div>
+
+                <p className="text-[11px] text-gray-500 leading-snug flex items-start gap-1.5">
+                  <FaLock className="text-gray-400 mt-0.5 shrink-0" />
+                  Once you enter a valid mobile number, we save these details so our team can help you finish
+                  your order if checkout is interrupted. See our{" "}
+                  <Link href="/privacy-policy" className="underline hover:text-gray-700">privacy policy</Link>.
+                </p>
               </div>
             </div>
 
@@ -867,7 +891,7 @@ const CheckoutView = () => {
                     discountAmount: item.discountAmount ?? 0
                   });
                   return (
-                    <div key={item.id} className="flex items-center gap-3 text-sm">
+                    <div key={getCartLineKey(item)} className="flex items-center gap-3 text-sm">
                       <Image
                         src={formatImageUrl(item.featuredImage)}
                         alt={item.name}
@@ -877,7 +901,9 @@ const CheckoutView = () => {
                       />
                       <div className="flex-1 truncate">
                         <p className="font-semibold text-gray-800 truncate">{item.name}</p>
-                        <p className="text-xs text-gray-500">Qty: {item.quantity}</p>
+                        <p className="text-xs text-gray-500">
+                          {item.selectedSize ? `Size: ${item.selectedSize} · ` : ""}Qty: {item.quantity}
+                        </p>
                       </div>
                       <div className="font-bold text-gray-800">
                         ৳{(unit * (item.quantity ?? 1)).toFixed(2)}
@@ -892,6 +918,7 @@ const CheckoutView = () => {
                 <CouponInput
                   items={cartItems.map((i) => ({ productId: i.id, quantity: i.quantity ?? 1 }))}
                   deliveryZone={deliveryZone}
+                  phone={phone}
                   appliedCouponCode={appliedCoupon?.couponCode}
                   appliedDiscountAmount={appliedCoupon?.discountAmount}
                   onCouponApplied={(res) => {
@@ -914,30 +941,58 @@ const CheckoutView = () => {
               <div className="border-t border-b border-gray-100 py-4 space-y-2 text-sm text-gray-600">
                 <div className="flex justify-between">
                   <span>Subtotal</span>
-                  <span className="font-semibold text-gray-800">৳{cartSubtotal.toFixed(2)}</span>
+                  <span className="font-semibold text-gray-800">{formatAmount(cartSubtotal)}</span>
                 </div>
                 <div className="flex justify-between">
                   <span>
                     Delivery Charge ({deliveryZone === "inside_dhaka" ? "Inside Dhaka" : "Outside Dhaka"})
                   </span>
-                  <span className="font-semibold text-gray-800">৳{deliveryCharge.toFixed(2)}</span>
+                  <span className="font-semibold text-gray-800">{formatAmount(deliveryCharge)}</span>
                 </div>
                 {appliedCoupon && (
                   <div className="flex justify-between text-emerald-600 font-semibold">
                     <span>Coupon Discount ({appliedCoupon.couponCode})</span>
-                    <span>-৳{appliedCoupon.discountAmount.toFixed(2)}</span>
+                    <span>-{formatAmount(couponDiscount)}</span>
                   </div>
                 )}
                 <div className="flex justify-between text-base font-extrabold text-[var(--color-green-primary)] pt-2 border-t border-gray-100">
                   <span>Total Amount</span>
-                  <span>৳{grandTotal.toFixed(2)}</span>
+                  <span>{formatAmount(grandTotal)}</span>
                 </div>
               </div>
+
+              {previewFailed && (
+                <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800 flex items-start gap-2">
+                  <FaExclamationTriangle className="mt-0.5 shrink-0" />
+                  <div>
+                    We couldn&apos;t calculate your total right now, so the order can&apos;t be placed yet.{" "}
+                    <button type="button" onClick={() => setPreviewRetryKey((k) => k + 1)} className="font-semibold underline cursor-pointer">
+                      Try again
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {unavailableItems.length > 0 && (
+                <div className="rounded-lg border border-red-200 bg-red-50 p-3 text-xs text-red-700 space-y-1.5">
+                  <p className="font-semibold flex items-center gap-1.5">
+                    <FaExclamationTriangle /> Some items can&apos;t be ordered
+                  </p>
+                  <ul className="list-disc pl-5 space-y-0.5">
+                    {unavailableItems.map((u) => (
+                      <li key={`${u.productId}-${u.size || ""}`}>{u.message}</li>
+                    ))}
+                  </ul>
+                  <button type="button" onClick={removeUnavailableItems} className="font-semibold underline cursor-pointer">
+                    Remove unavailable items
+                  </button>
+                </div>
+              )}
 
               {/* Place Order Button */}
               <button
                 type="submit"
-                disabled={isSubmitting}
+                disabled={isSubmitting || !canPlaceOrder}
                 className="w-full py-4 bg-[var(--color-green-primary)] hover:opacity-95 text-white font-bold text-lg rounded-full shadow-md transition-all duration-300 disabled:opacity-50 cursor-pointer flex items-center justify-center gap-2"
               >
                 {isSubmitting ? (
@@ -946,8 +1001,8 @@ const CheckoutView = () => {
                   <>
                     <FaShieldAlt />{" "}
                     {paymentMethod === "Online"
-                      ? `Pay Now (৳${grandTotal.toFixed(2)})`
-                      : `Place Order (৳${grandTotal.toFixed(2)})`}
+                      ? `Pay Now (${formatAmount(grandTotal)})`
+                      : `Place Order (${formatAmount(grandTotal)})`}
                   </>
                 )}
               </button>

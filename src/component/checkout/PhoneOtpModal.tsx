@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useState, useEffect, useRef } from 'react';
-import { CheckoutVerificationService } from '@/services/checkout-verification.service';
+import { CheckoutVerificationService, VerificationApiError } from '@/services/checkout-verification.service';
 import { showErrorToast, showSuccessToast } from '@/utils/toast-utils';
 import { FaPhoneAlt, FaLock, FaTimes, FaRedo, FaCheckCircle, FaExclamationTriangle } from 'react-icons/fa';
 
@@ -27,6 +27,7 @@ export const PhoneOtpModal: React.FC<PhoneOtpModalProps> = ({
     const [errorMessage, setErrorMessage] = useState<string | null>(null);
     const [isMockMode, setIsMockMode] = useState(false);
     const [mockOtpCode, setMockOtpCode] = useState<string | null>(null);
+    const [codeSent, setCodeSent] = useState(false);
 
     const sendInitiatedRef = useRef(false);
 
@@ -69,6 +70,8 @@ export const PhoneOtpModal: React.FC<PhoneOtpModalProps> = ({
             setErrorMessage(null);
             setIsMockMode(false);
             setMockOtpCode(null);
+            setCodeSent(false);
+            setActiveChallengeId(null);
         }
     }, [isOpen, formattedPhone]);
 
@@ -78,37 +81,38 @@ export const PhoneOtpModal: React.FC<PhoneOtpModalProps> = ({
         setCooldown(60);
         setOtpCode('');
         setErrorMessage(null);
+        setCodeSent(false);
 
         try {
-            // 1. Initiate verification challenge on backend
             const startRes = await CheckoutVerificationService.startChallenge(formattedPhone);
-            if (startRes?.challengeId) {
-                setActiveChallengeId(startRes.challengeId);
-            }
+            setActiveChallengeId(startRes.challengeId);
+            setCodeSent(true);
 
-            // Check if mock/demo mode is active
-            if (startRes?.provider === 'MOCK' || startRes?.mockOtpCode || !startRes?.provider) {
-                const code = startRes?.mockOtpCode || '123456';
-                setIsMockMode(true);
-                setMockOtpCode(code);
-                setOtpCode(code);
-                showSuccessToast(`Demo OTP Mode: Verification code is ${code}`);
-                setIsSending(false);
-                return;
-            }
+            // Demo mode is shown only when the server explicitly says it is running the mock
+            // provider and hands back the code. Any other outcome is treated as a real SMS.
+            const isServerMock = startRes.provider === 'MOCK' && Boolean(startRes.mockOtpCode);
+            setIsMockMode(isServerMock);
+            setMockOtpCode(isServerMock ? startRes.mockOtpCode ?? null : null);
 
-            // Direct OTP dispatch
+            if (!isServerMock) {
+                showSuccessToast(`Verification code sent to ${formattedPhone}`);
+            }
+        } catch (error: unknown) {
+            const status = error instanceof VerificationApiError ? error.status : undefined;
+            const message =
+                error instanceof Error && error.message
+                    ? error.message
+                    : 'Could not send the verification code. Please try again.';
             setIsMockMode(false);
             setMockOtpCode(null);
-            showSuccessToast(`Verification code sent to ${formattedPhone}`);
-        } catch (error: any) {
-            console.warn('[PhoneOtpModal] Verification start error, falling back to mock OTP for client presentation:', error);
-            // Seamless client demo fallback
-            const fallbackCode = '123456';
-            setIsMockMode(true);
-            setMockOtpCode(fallbackCode);
-            setOtpCode(fallbackCode);
-            showSuccessToast(`Demo OTP Mode: Verification code is ${fallbackCode}`);
+            setErrorMessage(message);
+            showErrorToast(message);
+
+            // A rate-limit answer keeps the countdown; anything else can be retried right away.
+            if (status !== 429) {
+                setCooldown(0);
+                setCanResend(true);
+            }
         } finally {
             setIsSending(false);
         }
@@ -132,15 +136,12 @@ export const PhoneOtpModal: React.FC<PhoneOtpModalProps> = ({
                 challengeId: activeChallengeId || undefined
             });
 
-            if (confirmRes?.verificationId) {
-                showSuccessToast('Phone number verified successfully!');
-                onVerified(confirmRes.verificationId, confirmRes.phone);
-                onClose();
-            } else {
-                throw new Error('Verification confirmation failed on server.');
-            }
-        } catch (err: any) {
-            const msg = err?.message || 'Invalid verification code. Please check and try again.';
+            showSuccessToast('Phone number verified successfully!');
+            onVerified(confirmRes.verificationId, confirmRes.phone);
+            onClose();
+        } catch (err: unknown) {
+            const msg =
+                err instanceof Error && err.message ? err.message : 'Invalid verification code. Please check and try again.';
             setErrorMessage(msg);
             showErrorToast(msg);
         } finally {
@@ -193,22 +194,23 @@ export const PhoneOtpModal: React.FC<PhoneOtpModalProps> = ({
                             </span>
                             <button
                                 type="button"
-                                onClick={() => setOtpCode(mockOtpCode || '123456')}
+                                onClick={() => setOtpCode(mockOtpCode || '')}
                                 className="text-[11px] font-bold text-emerald-700 hover:text-emerald-900 underline cursor-pointer"
                             >
                                 Auto-fill Code
                             </button>
                         </div>
                         <p className="text-emerald-800 leading-relaxed text-xs">
-                            Test mode active. Your OTP is: <strong className="font-mono text-sm text-emerald-950 font-bold bg-white px-2 py-0.5 rounded border border-emerald-300 ml-1">{mockOtpCode || '123456'}</strong>
+                            Test mode active. Your OTP is: <strong className="font-mono text-sm text-emerald-950 font-bold bg-white px-2 py-0.5 rounded border border-emerald-300 ml-1">{mockOtpCode}</strong>
                         </p>
                     </div>
-                ) : (
-                    /* Info Text for live mode */
+                ) : isSending ? (
+                    <p className="text-xs text-gray-600 leading-relaxed">Sending verification code…</p>
+                ) : codeSent ? (
                     <p className="text-xs text-gray-600 leading-relaxed">
                         We sent a 6-digit verification code to your phone number to confirm your order.
                     </p>
-                )}
+                ) : null}
 
                 {/* Form */}
                 <form onSubmit={handleVerify} className="space-y-4">
@@ -250,7 +252,7 @@ export const PhoneOtpModal: React.FC<PhoneOtpModalProps> = ({
                     {/* Submit Button */}
                     <button
                         type="submit"
-                        disabled={isVerifying || otpCode.length !== 6}
+                        disabled={isVerifying || !codeSent || otpCode.length !== 6}
                         className="w-full py-3.5 bg-emerald-700 hover:bg-emerald-800 text-white font-bold text-sm rounded-xl shadow-md transition disabled:opacity-40 disabled:cursor-not-allowed flex items-center justify-center gap-2 cursor-pointer"
                     >
                         {isVerifying ? (

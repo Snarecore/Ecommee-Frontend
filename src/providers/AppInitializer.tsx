@@ -150,9 +150,20 @@ const AppInitializer = () => {
                             return;
                         }
                     }
+
+                    // The server answered definitively: there is no session. Drop the cached hint
+                    // (localStorage / the `user` cookie), which can be stale or hand-made, so a
+                    // client-side "signed in" state always reflects a session the backend accepted.
+                    if (!isUnmounted) {
+                        setUser(null);
+                        persistUserSession(null);
+                        setAuthStatus("unauthenticated");
+                    }
+                    return;
                 }
 
-                // If no server session and no valid local session
+                // Server unreachable or erroring: keep a cached session so a blip doesn't log the
+                // customer out; every API call is still authorised by the backend.
                 if (!isUnmounted) {
                     const rawUser = getCookie("user") || (typeof window !== "undefined" ? localStorage.getItem("user") : null);
                     if (!rawUser) {

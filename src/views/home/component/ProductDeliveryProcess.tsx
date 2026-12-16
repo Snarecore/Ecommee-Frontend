@@ -97,7 +97,6 @@ const ProductDeliveryProcess: React.FC<ProductDeliveryProcessProps> = ({ content
 
           {/* 4-Step Process Timeline - 1 column on mobile (clean & spacious), 2 on tablet, 4 on desktop */}
           <div className="relative grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5 sm:gap-6 lg:gap-5">
-            {/* Desktop Connecting Line behind steps */}
             <div 
               className="hidden lg:block absolute top-[44px] left-[12%] right-[12%] h-[2px] bg-slate-200 dark:bg-slate-800 -z-0" 
               aria-hidden="true" 
