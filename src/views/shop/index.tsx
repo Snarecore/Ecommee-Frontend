@@ -39,7 +39,7 @@ const Shop = ({ initialData, initialUrl }: ShopProps = {}) => {
     const searchParams = useSearchParams();
     const [isMobileSidebarOpen, setIsMobileSidebarOpen] = useState(false);
     const metaData = useAtomValue(metaDataAtom);
-    const shopMeta = metaData?.find(item => item.page?.toLowerCase().includes("shop"));
+    const shopMeta = Array.isArray(metaData) ? metaData.find(item => item.page?.toLowerCase().includes("shop")) : undefined;
 
     const searchEntries = searchParams ? Array.from(searchParams.entries()) : [];
     const categoryEntry = searchEntries.find(([key]) => key.endsWith('CategoryId'));
@@ -69,6 +69,7 @@ const Shop = ({ initialData, initialUrl }: ShopProps = {}) => {
     });
 
     const getCategoryBreadcrumb = (categories: any[]): string[] => {
+        if (!Array.isArray(categories)) return [];
         for (const main of categories) {
             if (main.id === categoryId) return [main.name];
             for (const first of main.firstCategories || []) {
@@ -97,6 +98,7 @@ const Shop = ({ initialData, initialUrl }: ShopProps = {}) => {
     }, []);
 
     const findCategoryById = (categories: any[], id: string): any | undefined => {
+        if (!Array.isArray(categories)) return undefined;
         for (const category of categories) {
             if (category.id === id) return category;
 
