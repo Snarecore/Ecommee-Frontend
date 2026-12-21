@@ -57,10 +57,12 @@ const ProductSizePickerModal: React.FC<ProductSizePickerModalProps> = ({
 
     const calculatedPrice = finalPrice({
         price: Number(price) || 0,
+        sellingPrice: product.sellingPrice,
+        pricing: product.pricing,
         discountType: discountType,
         discountAmount: discountAmount ?? 0,
     });
-    const original = Number(price) || 0;
+    const original = Number(product.pricing?.originalPrice ?? price) || 0;
     const hasDiscount = calculatedPrice < original;
 
     const availableSizes = getProductSizes(product);

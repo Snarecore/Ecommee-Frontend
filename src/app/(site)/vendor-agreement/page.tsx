@@ -1,5 +1,10 @@
 import PolicyView from "@/views/policy-view";
 
-export default function VendorAgreementPage() {
-  return <PolicyView apiUrl="policy-eleven-cms" />;
+export const metadata = {
+  title: "Vendor Agreement | Fashion Time",
+  description: "Read Fashion Time’s Vendor Agreement.",
+};
+
+export default function Page() {
+  return <PolicyView slug="vendor-agreement" />;
 }

@@ -134,6 +134,8 @@ const useCart = () => {
 		return cartItems.reduce((total, item) => {
 			const unit = finalPrice({
 				price: Number(item.price) || 0,
+				sellingPrice: item.sellingPrice,
+				pricing: item.pricing,
 				discountType: item.discountType,
 				discountAmount: item.discountAmount ?? 0
 			});

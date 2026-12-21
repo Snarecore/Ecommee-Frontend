@@ -21,9 +21,8 @@ import { metaDataAtom } from "../../store/global-store";
 // 👇 Adjust this import path to wherever your helper lives
 import { finalPrice, formatImageUrl } from "../../utils/product-utils"; 
 import { isProductOutOfStock, isSizeOutOfStock } from "../../utils/stock-utils";
-import { postData } from "../../services/api-service";
-import { getUserToken } from "../../hooks/useApi";
 import { showErrorToast } from "../../utils/toast-utils";
+import { useOrderPreview } from "../../hooks/useOrderPreview";
 
 const MyCart = () => {
   const { fetchData } = useAPI();
@@ -61,71 +60,39 @@ const MyCart = () => {
     fetchCartPageData();
   }, []);
 
-  // Authoritative server-calculated subtotal (Backend SSOT)
-  const [serverSubtotal, setServerSubtotal] = useState<number | null>(null);
-
-  useEffect(() => {
-    if (cartItems.length === 0) {
-      setServerSubtotal(0);
-      return;
-    }
-
-    let isCancelled = false;
-    const fetchCartPreview = async () => {
-      try {
-        const payload = {
-          items: cartItems.map((item) => ({
-            productId: item.id,
-            quantity: item.quantity ?? 1,
-            size: item.selectedSize
-          }))
-        };
-        const token = getUserToken();
-        const res: any = await postData({
-          url: apiConfig.customer.orderPreviewUrl || "orders/preview",
-          token,
-          body: payload
-        });
-        const data = res?.data || res;
-        if (isCancelled || !data) return;
-
-        // A product that was deleted, unpublished or unapproved after it was added: drop it from
-        // the cart and tell the customer, instead of carrying it to a checkout that will refuse it.
-        const gone: Array<{ productId: string }> = Array.isArray(data.unavailableItems)
-          ? (data.unavailableItems as Array<{ productId: string; code?: string }>).filter((u) => u?.code === "PRODUCT_UNAVAILABLE")
-          : [];
-        if (gone.length > 0) {
-          const goneIds = new Set(gone.map((u) => String(u.productId)));
-          const removed = cartItems.filter((it) => goneIds.has(String(it.id)));
-          removed.forEach((it) => removeFromCart(it));
-          if (removed.length > 0) {
-            const names = removed.map((it) => it.name).filter(Boolean).join(", ");
-            showErrorToast(
-              `${names || "An item"} ${removed.length === 1 ? "is" : "are"} no longer available and ${removed.length === 1 ? "was" : "were"} removed from your cart.`
-            );
-            return; // the cart change triggers a fresh preview
-          }
-        }
-
-        if (data.subtotal !== undefined) {
-          setServerSubtotal(Number(data.subtotal) || 0);
-        }
-      } catch {
-        // Fallback gracefully
+  // Authoritative server-calculated subtotal & live item prices (Backend SSOT)
+  const { subtotal: serverSubtotal, serverItemPrices } = useOrderPreview({
+    items: cartItems.map((item) => ({
+      productId: item.id,
+      quantity: item.quantity ?? 1,
+      size: item.selectedSize,
+    })),
+    onUnavailableItems: (unavailable) => {
+      // A product that was deleted, unpublished or unapproved after it was added: drop it from
+      // the cart and tell the customer, instead of carrying it to a checkout that will refuse it.
+      const goneIds = new Set(
+        unavailable
+          .filter((u) => u?.code === "PRODUCT_UNAVAILABLE")
+          .map((u) => String(u.productId))
+      );
+      if (goneIds.size === 0) return;
+      const removed = cartItems.filter((it) => goneIds.has(String(it.id)));
+      removed.forEach((it) => removeFromCart(it));
+      if (removed.length > 0) {
+        const names = removed.map((it) => it.name).filter(Boolean).join(", ");
+        showErrorToast(
+          `${names || "An item"} ${removed.length === 1 ? "is" : "are"} no longer available and ${removed.length === 1 ? "was" : "were"} removed from your cart.`
+        );
       }
-    };
-
-    fetchCartPreview();
-
-    return () => {
-      isCancelled = true;
-    };
-  }, [cartItems]);
+    },
+  });
 
   // Fallback local subtotal calculation
   const fallbackSubtotal = cartItems.reduce((sum, item) => {
     const unit = finalPrice({
       price: Number(item.price) || 0,
+      sellingPrice: item.sellingPrice,
+      pricing: item.pricing,
       discountType: item.discountType,
       discountAmount: item.discountAmount ?? 0,
     });
@@ -176,14 +143,21 @@ const MyCart = () => {
 
                   <div className="space-y-3.5">
                     {cartItems.map((item) => {
-                      const original = Number(item.price) || 0;
-                      const unitPrice = finalPrice({
-                        price: original,
-                        discountType: item.discountType,
-                        discountAmount: item.discountAmount ?? 0,
-                      });
+                      const livePrice = serverItemPrices[`${item.id}::${item.selectedSize || ""}`];
+                      const original = Number(livePrice?.basePrice ?? item.pricing?.originalPrice ?? item.price) || 0;
+                      const unitPrice = livePrice
+                        ? livePrice.unitPrice
+                        : finalPrice({
+                            price: original,
+                            sellingPrice: item.sellingPrice,
+                            pricing: item.pricing,
+                            discountType: item.discountType,
+                            discountAmount: item.discountAmount ?? 0,
+                          });
                       const hasDiscount = unitPrice < original;
-                      const lineSubtotal = unitPrice * (item.quantity ?? 1);
+                      const lineSubtotal = livePrice
+                        ? livePrice.itemSubtotal
+                        : unitPrice * (item.quantity ?? 1);
                       const isItemOutOfStock = isProductOutOfStock(item) || (item.selectedSize ? isSizeOutOfStock(item, item.selectedSize) : false);
 
                       return (

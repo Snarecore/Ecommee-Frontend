@@ -353,11 +353,13 @@ const Product = ({ initialData }: ProductProps) => {
 
     const calculatedPrice = finalPrice({
         price: Number(product?.price) || 0,
+        sellingPrice: product?.sellingPrice,
+        pricing: product?.pricing,
         discountType: product?.discountType,
         discountAmount: product?.discountAmount ?? 0
     });
 
-    const original = Number(product?.price) || 0;
+    const original = Number(product?.pricing?.originalPrice ?? product?.price) || 0;
     const hasDiscount = calculatedPrice < original;
     return (
         <>

@@ -1,5 +1,10 @@
-import ExchangePolicy from "@/views/exchange-return-policy";
+import PolicyView from "@/views/policy-view";
 
-export default function RefundReturnPolicyPage() {
-  return <ExchangePolicy />;
+export const metadata = {
+  title: "Refund & Return Policy | Fashion Time",
+  description: "Review return eligibility, refund requirements and how to start a return at Fashion Time.",
+};
+
+export default function Page() {
+  return <PolicyView slug="refund-return-policy" />;
 }

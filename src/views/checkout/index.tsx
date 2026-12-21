@@ -136,6 +136,7 @@ const CheckoutView = () => {
     totalAmount: number;
     canCheckout: boolean;
     unavailableItems: Array<{ productId: string; size?: string; code: string; message: string }>;
+    itemPrices?: Record<string, { unitPrice: number; itemSubtotal: number }>;
   } | null>(null);
   const [isCalculatingPrice, setIsCalculatingPrice] = useState(false);
   const [previewFailed, setPreviewFailed] = useState(false);
@@ -167,6 +168,18 @@ const CheckoutView = () => {
         });
         const data = res?.data || res;
         if (!isCancelled && data && (data.subtotal !== undefined || data.totalAmount !== undefined)) {
+          const itemPrices: Record<string, { unitPrice: number; itemSubtotal: number }> = {};
+          const previewItems = Array.isArray(data.items)
+            ? data.items
+            : Array.isArray(data.calculatedItems)
+              ? data.calculatedItems
+              : [];
+          for (const calc of previewItems) {
+            itemPrices[`${calc.productId}::${calc.size || ""}`] = {
+              unitPrice: Number(calc.unitPrice) || 0,
+              itemSubtotal: Number(calc.itemSubtotal) || 0
+            };
+          }
           setServerCalculation({
             subtotal: Number(data.subtotal) || 0,
             deliveryCharge: Number(data.deliveryCharge) || 0,
@@ -174,7 +187,8 @@ const CheckoutView = () => {
             discountAmount: Number(data.discountAmount) || 0,
             totalAmount: Number(data.totalAmount) || 0,
             canCheckout: data.canCheckout !== false,
-            unavailableItems: Array.isArray(data.unavailableItems) ? data.unavailableItems : []
+            unavailableItems: Array.isArray(data.unavailableItems) ? data.unavailableItems : [],
+            itemPrices
           });
         } else if (!isCancelled) {
           setServerCalculation(null);
@@ -884,11 +898,17 @@ const CheckoutView = () => {
               {/* Items Preview */}
               <div className="space-y-3 max-h-60 overflow-y-auto pr-1">
                 {cartItems.map((item) => {
-                  const unit = finalPrice({
-                    price: Number(item.price) || 0,
-                    discountType: item.discountType,
-                    discountAmount: item.discountAmount ?? 0
-                  });
+                  const liveItemPrice = serverCalculation?.itemPrices?.[`${item.id}::${item.selectedSize || ""}`];
+                  const unit = liveItemPrice
+                    ? liveItemPrice.unitPrice
+                    : finalPrice({
+                        price: Number(item.price) || 0,
+                        sellingPrice: item.sellingPrice,
+                        pricing: item.pricing,
+                        discountType: item.discountType,
+                        discountAmount: item.discountAmount ?? 0
+                      });
+                  const lineTotal = liveItemPrice ? liveItemPrice.itemSubtotal : unit * (item.quantity ?? 1);
                   return (
                     <div key={getCartLineKey(item)} className="flex items-center gap-3 text-sm">
                       <Image
@@ -905,7 +925,7 @@ const CheckoutView = () => {
                         </p>
                       </div>
                       <div className="font-bold text-gray-800">
-                        ৳{(unit * (item.quantity ?? 1)).toFixed(2)}
+                        ৳{lineTotal.toFixed(2)}
                       </div>
                     </div>
                   );

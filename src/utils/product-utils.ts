@@ -5,12 +5,27 @@ type DiscountType = "NONE" | "PERCENT" | "PERCENTAGE" | "FLAT" | string;
 export function finalPrice({
     price,
     discountType,
-    discountAmount = 0
+    discountAmount = 0,
+    sellingPrice,
+    pricing
 }: {
     price: number;
     discountType?: DiscountType | null;
     discountAmount?: number;
+    sellingPrice?: number | null;
+    pricing?: { sellingPrice?: number | null } | null;
 }): number {
+    // Prefer authoritative backend-calculated selling price to prevent double rounding.
+    const backendSellingPrice =
+        pricing?.sellingPrice !== undefined && pricing?.sellingPrice !== null
+            ? Number(pricing.sellingPrice)
+            : sellingPrice !== undefined && sellingPrice !== null
+              ? Number(sellingPrice)
+              : NaN;
+    if (Number.isFinite(backendSellingPrice) && backendSellingPrice >= 0) {
+        return Math.max(0, Math.round((backendSellingPrice + Number.EPSILON) * 100) / 100);
+    }
+
     const originalPrice = Number(price) || 0;
     const discountPrice = Number(discountAmount) || 0;
 

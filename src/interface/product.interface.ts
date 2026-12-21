@@ -4,10 +4,24 @@ export enum DiscountType {
     FLAT = 'FLAT'
 }
 
+export interface ProductPricingBreakdown {
+    currency: string;
+    originalPrice: number;
+    productDiscountAmount: number;
+    priceAfterProductDiscount: number;
+    megaDiscountAmount: number;
+    sellingPrice: number;
+    totalSavings: number;
+    effectiveDiscountPercent: number;
+    isMegaDiscountApplied: boolean;
+}
+
 export interface Product {
     id: string;
     name: string;
     price: number;
+    sellingPrice?: number;
+    pricing?: ProductPricingBreakdown;
     rating?: number;
     featuredImage: string;
     mainCategoryName: string;

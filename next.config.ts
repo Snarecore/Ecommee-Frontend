@@ -39,6 +39,12 @@ const nextConfig: NextConfig = {
   typescript: {
     ignoreBuildErrors: false,
   },
+  async redirects() {
+    return [
+      { source: "/exchange-policy", destination: "/refund-return-policy", permanent: true },
+      { source: "/faq", destination: "/faqs", permanent: true },
+    ];
+  },
   // Proxy the API through this origin so the backend's httpOnly auth cookies are
   // first-party. Set BACKEND_API_URL (e.g. https://backend.example.com/api/v1) and
   // NEXT_PUBLIC_API_BASE_URL=/api/v1 to enable it.
